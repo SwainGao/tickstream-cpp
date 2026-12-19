@@ -2,5 +2,17 @@ add_executable(tickstream_parser_tests parser_test.cpp)
 target_include_directories(tickstream_parser_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(tickstream_parser_tests PRIVATE tickstream simdjson::simdjson GTest::gtest_main)
 target_compile_definitions(tickstream_parser_tests PRIVATE TS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
+add_executable(tickstream_stream_engine_tests stream_engine_test.cpp)
+target_include_directories(tickstream_stream_engine_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(tickstream_stream_engine_tests PRIVATE tickstream simdjson::simdjson GTest::gtest_main)
+
+add_executable(tickstream_rest_client_tests rest_client_test.cpp)
+target_include_directories(tickstream_rest_client_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(tickstream_rest_client_tests PRIVATE tickstream simdjson::simdjson GTest::gtest_main)
+target_compile_definitions(tickstream_rest_client_tests PRIVATE TS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
 include(GoogleTest)
 gtest_discover_tests(tickstream_parser_tests)
+gtest_discover_tests(tickstream_stream_engine_tests)
+gtest_discover_tests(tickstream_rest_client_tests)

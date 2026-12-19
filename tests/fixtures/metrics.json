@@ -1,0 +1,1 @@
+{"asOf":1797717309,"pipeline":{"feedAgeSecs":15829,"note":"age of the newest print we hold. Your own network latency is on top of this."},"coverage":{"symbolsWarm":68,"optionRootsWarm":20},"streams":{"active":90,"roundedTo":10},"guarantee":{"url":"https://tick-stream.xyz/pricing","note":"If a session gaps, the month is credited. Gap history is on the status page."}}

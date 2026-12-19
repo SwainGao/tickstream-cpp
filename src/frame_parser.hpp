@@ -85,7 +85,7 @@ struct ParsedFrame {
 /// once the internal storage has reached its high-water mark.
 class FrameParser {
  public:
-  using Sink = std::function<void(const ParsedFrame&)>;
+  using Sink = std::function<void(ParsedFrame&)>;
 
   FrameParser();
   ~FrameParser();

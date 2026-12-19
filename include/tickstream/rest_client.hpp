@@ -1,0 +1,343 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "tickstream/detail/http_transport.hpp"
+#include "tickstream/error.hpp"
+#include "tickstream/types.hpp"
+
+namespace tickstream {
+
+/// Configuration for RestClient.
+struct RestConfig {
+  /// API key. Empty means read the TICKSTREAM_API_KEY environment variable.
+  std::string api_key;
+  std::string base_url = "https://api.tick-stream.xyz/v1";
+  std::chrono::milliseconds timeout{30000};
+};
+
+namespace detail {
+class RestClientImpl;
+}
+
+// ---------------------------------------------------------------------------
+// REST result types (owned values; raw_json() returns the response body)
+// ---------------------------------------------------------------------------
+
+struct SymbolInfo {
+  std::string symbol;
+  std::string name;
+  std::string exchange;
+  std::string contract;
+  std::string contract_since;
+  bool subscribed = false;
+  bool streaming = false;
+};
+
+struct Symbols {
+  RestMeta meta;
+  std::vector<SymbolInfo> futures;
+  std::vector<SymbolInfo> options;
+  std::string note;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct Metrics {
+  RestMeta meta;
+  std::int64_t as_of = 0;
+  std::int64_t feed_age_secs = 0;
+  std::int64_t symbols_warm = 0;
+  std::int64_t option_roots_warm = 0;
+  std::int64_t streams_active = 0;
+  std::int64_t streams_rounded_to = 0;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct Quote {
+  RestMeta meta;
+  std::string symbol;
+  double price = 0.0;
+  double bid = 0.0;
+  double ask = 0.0;
+  std::int64_t ts = 0;
+  std::int64_t price_ts = 0;
+  std::int64_t quote_ts = 0;
+  bool delayed = false;
+  std::int64_t delay_secs = 0;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+/// Tick row as returned by /v1/ticks and /v1/history/ticks: `ts` is microseconds.
+struct RecentTick {
+  std::int64_t ts_us = 0;
+  double price = 0.0;
+  std::int64_t size = 0;
+  std::string side;
+};
+
+struct TickPage {
+  RestMeta meta;
+  std::uint64_t count = 0;
+  bool truncated = false;
+  std::string order;
+  bool has_window = false;
+  std::int64_t window_start = 0;
+  std::int64_t window_end = 0;
+  std::string note;
+  std::vector<RecentTick> rows;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct L3Row {
+  std::string symbol;
+  std::string contract;
+  std::string order_id;
+  L3Action action = L3Action::New;
+  BookSide side = BookSide::Bid;
+  double price = 0.0;
+  std::int64_t size = 0;
+  std::int64_t priority = 0;
+  std::int64_t seq = 0;
+  std::int64_t ord = 0;
+  bool snap = false;
+  std::int32_t snap_i = 0;
+  std::int32_t snap_rows = 0;
+  bool inferred = false;
+  std::int64_t ts = 0;
+  std::int64_t ns = 0;
+};
+
+struct L3Page {
+  RestMeta meta;
+  std::uint64_t count = 0;
+  bool truncated = false;
+  std::vector<L3Row> rows;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct TickHistory {
+  RestMeta meta;
+  std::string symbol;
+  std::int64_t start = 0;
+  std::int64_t end = 0;
+  std::uint64_t count = 0;
+  bool truncated = false;
+  std::optional<std::int64_t> snapshot_until;
+  bool history_clamped = false;
+  std::vector<RecentTick> rows;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct BookHistoryRow {
+  std::int64_t ts_us = 0;
+  BookSide side = BookSide::Bid;
+  std::int32_t level = 0;
+  double price = 0.0;
+  std::int64_t size = 0;
+  std::int32_t flag = 0;
+};
+
+struct BookHistory {
+  RestMeta meta;
+  std::string symbol;
+  std::uint64_t count = 0;
+  bool truncated = false;
+  std::vector<BookHistoryRow> rows;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+/// Owned counterpart of the streaming OptionChainRow.
+struct OptionChainDataRow {
+  double strike = 0.0;
+  std::string right;
+  std::string expiry;
+  std::optional<double> bid;
+  std::optional<double> ask;
+  std::optional<double> last;
+  std::optional<double> volume;
+  std::optional<double> open_interest;
+  std::optional<double> iv;
+  std::optional<double> iv_error;
+  std::optional<double> delta;
+  std::optional<double> gamma;
+  std::optional<double> theta;
+  std::optional<double> vega;
+  std::optional<double> rho;
+  std::optional<double> vanna;
+  std::optional<double> charm;
+  std::optional<double> vomma;
+  std::optional<double> veta;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct OptionChainResult {
+  RestMeta meta;
+  std::string symbol;
+  std::uint32_t count = 0;
+  std::vector<OptionChainDataRow> rows;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+/// One named field of a generic option-history row.
+struct RowField {
+  std::string name;
+  enum class Kind : std::uint8_t { String, Number, Boolean, Other } kind = Kind::Other;
+  double number = 0.0;
+  bool boolean = false;
+  std::string text;
+};
+
+/// One row of an option-history response: named fields + the original JSON object.
+struct Row {
+  std::vector<RowField> fields;
+  std::string raw;
+
+  bool has(std::string_view name) const noexcept;
+  std::optional<double> number(std::string_view name) const noexcept;
+  std::optional<std::string_view> string(std::string_view name) const noexcept;
+  bool boolean(std::string_view name, bool default_value = false) const noexcept;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct ContractKey {
+  std::string symbol;
+  std::string expiration;
+  double strike = 0.0;
+  std::string right;
+};
+
+struct ContractRows {
+  ContractKey key;
+  std::vector<Row> data;
+};
+
+struct OptionRows {
+  RestMeta meta;
+  std::vector<ContractRows> contracts;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct Expirations {
+  RestMeta meta;
+  std::string symbol;
+  std::vector<std::string> expirations;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+struct Strikes {
+  RestMeta meta;
+  std::string symbol;
+  std::string expiration;
+  std::vector<double> strikes;
+  std::string raw;
+  std::string_view raw_json() const noexcept { return raw; }
+};
+
+// ---------------------------------------------------------------------------
+// Query types
+// ---------------------------------------------------------------------------
+
+/// The 11 row-returning /v1/options/<type> requests (`chain` has its own method).
+enum class OptionRequest {
+  Greeks,
+  Eod,
+  Ohlc,
+  Oi,
+  Quote,
+  Trade,
+  TradeQuote,
+  GreeksHistory,
+  TradeGreeks,
+  AtTime,
+  Root,
+};
+
+const char* option_request_wire_name(OptionRequest type) noexcept;
+
+struct TickQuery {
+  std::string symbol;
+  std::optional<std::string> start;  // Unix seconds or ISO-8601 UTC
+  std::optional<std::string> end;
+  std::optional<std::int64_t> limit;
+  std::optional<std::string> order;  // "asc" or "desc"
+};
+
+struct L3Query {
+  std::string symbol;
+  std::optional<std::string> start;
+  std::optional<std::string> end;
+};
+
+struct HistoryQuery {
+  std::string symbol;
+  std::optional<std::string> start;
+  std::optional<std::string> end;
+  std::optional<std::int64_t> limit;
+};
+
+struct BookHistoryQuery {
+  std::string symbol;
+  std::optional<std::string> start;
+  std::optional<std::string> end;
+  std::optional<std::int64_t> levels;
+  std::optional<std::int64_t> limit;
+};
+
+struct OptionQuery {
+  std::optional<std::string> symbol;
+  std::optional<std::string> exp;
+  std::optional<std::string> strike;
+  std::optional<std::string> right;
+  std::optional<std::string> date;
+  std::optional<std::string> start_date;
+  std::optional<std::string> end_date;
+  std::optional<std::int64_t> max_dte;
+  std::optional<std::int64_t> strike_range;
+  std::optional<std::int64_t> interval_ms;
+  std::optional<std::string> at;
+};
+
+/// Synchronous, thread-safe REST client for the Tickstream market-data API.
+class RestClient {
+ public:
+  explicit RestClient(RestConfig config);
+  /// Test/advanced seam: inject a custom HTTP transport.
+  RestClient(RestConfig config, std::shared_ptr<detail::HttpTransport> transport);
+  ~RestClient();
+  RestClient(const RestClient&) = delete;
+  RestClient& operator=(const RestClient&) = delete;
+
+  Result<Symbols> get_symbols() const;
+  Result<Metrics> get_metrics() const;
+  Result<Quote> get_quote(std::string_view symbol) const;
+  Result<TickPage> get_ticks(const TickQuery& query) const;
+  Result<L3Page> get_l3(const L3Query& query) const;
+  Result<TickHistory> get_history_ticks(const HistoryQuery& query) const;
+  Result<BookHistory> get_history_book(const BookHistoryQuery& query) const;
+  Result<OptionChainResult> get_option_chain(std::string_view underlying) const;
+  Result<OptionRows> get_option_rows(OptionRequest type, const OptionQuery& query) const;
+  Result<Expirations> get_option_expirations(std::string_view symbol) const;
+  Result<Strikes> get_option_strikes(std::string_view symbol, std::string_view expiration) const;
+
+ private:
+  std::unique_ptr<detail::RestClientImpl> impl_;
+};
+
+}  // namespace tickstream

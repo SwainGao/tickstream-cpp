@@ -28,7 +28,10 @@ struct Error {
   int http_status = 0;
   std::string code;
   std::string message;
-  std::string requires;
+  /// Missing entitlement named by a 403 response, when the server sent one.
+  std::string requires_plan;
+  /// Retry-After on an API error (e.g. 503 history_busy / chain_loading), when sent.
+  std::optional<std::int64_t> retry_after_seconds;
 };
 
 /// Minimal outcome type: either a value or an Error.

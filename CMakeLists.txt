@@ -17,6 +17,10 @@ include(cmake/Dependencies.cmake)
 add_library(tickstream
   src/version.cpp
   src/frame_parser.cpp
+  src/stream_engine.cpp
+  src/stream_client.cpp
+  src/rest_client.cpp
+  src/http_transport_curl.cpp
 )
 add_library(tickstream::tickstream ALIAS tickstream)
 
@@ -28,10 +32,17 @@ target_include_directories(tickstream
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_features(tickstream PUBLIC cxx_std_20)
-target_link_libraries(tickstream PRIVATE simdjson::simdjson)
+find_package(Boost 1.81 REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+find_package(CURL REQUIRED)
+target_link_libraries(tickstream PRIVATE simdjson::simdjson Boost::headers OpenSSL::SSL OpenSSL::Crypto Threads::Threads CURL::libcurl)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(tickstream PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+add_executable(ts_smoke examples/smoke.cpp)
+target_link_libraries(ts_smoke PRIVATE tickstream::tickstream)
 
 if(TS_BUILD_TESTS)
   enable_testing()

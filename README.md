@@ -2,10 +2,18 @@
 
 C++20 client for Tickstream market data (CME futures and options).
 
-Status: work in progress. Currently implemented: public value types for every
-streaming frame and a zero-allocation simdjson on-demand frame parser with
-offline fixture tests and a parse benchmark. WebSocket streaming client and
-REST client are next.
+Status: work in progress. Implemented:
+
+- public value types for every streaming frame (`types.hpp`)
+- zero-allocation simdjson on-demand frame parser (`frame_parser`)
+- WebSocket streaming client (`StreamClient`) on Boost.Beast: single I/O thread,
+  pure callbacks, desired-state subscriptions, auto-reconnect with capped
+  exponential backoff, auto-resubscribe, heartbeat pong + RTT probes
+- REST client (`RestClient`) on libcurl covering the market-data endpoints
+  (symbols, quote, ticks, l3, history ticks/book, public metrics, options chain,
+  the 11 option-history request types, expirations, strikes)
+- offline fixtures + unit tests for parser, stream protocol engine and REST
+  client; parse benchmark; manual live smoke tool `ts_smoke`
 
 ## Build
 
@@ -26,5 +34,6 @@ variant.
 - `include/tickstream/` — public headers (`types.hpp`, `error.hpp`, `version.hpp`)
 - `src/` — implementation and the internal frame parser
 - `tests/` — offline protocol fixture tests
+- `examples/smoke.cpp` — manual live smoke tool (`ts_smoke`)
 - `benchmarks/` — Google Benchmark parse baselines
 - `ref/` — read-only clones of the official Python/Rust SDKs (not committed)
