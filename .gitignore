@@ -1,0 +1,4 @@
+build*/
+ref/
+.cache/
+compile_commands.json
