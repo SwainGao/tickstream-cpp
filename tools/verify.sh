@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+case "${1:-release}" in
+  release)
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build -j
+    ctest --test-dir build --output-on-failure
+    ;;
+  san)
+    cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+    cmake --build build-san -j
+    ctest --test-dir build-san --output-on-failure
+    ;;
+  bench)
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build -j --target tickstream_bench
+    ./build/benchmarks/tickstream_bench
+    ;;
+  *)
+    echo "usage: $0 release|san|bench" >&2
+    exit 2
+    ;;
+esac
