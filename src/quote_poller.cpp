@@ -34,17 +34,20 @@ Milliseconds failure_delay(const Error& error, Milliseconds base_delay,
   return base_delay * multiplier;
 }
 
-}  // namespace
-
-void poll_quotes(std::stop_token stop, RestConfig config, const std::string& symbol,
-                 Milliseconds interval, std::size_t max_requests,
-                 std::shared_ptr<HttpTransport> transport, QuoteSink sink,
-                 std::function<bool()> before_request) {
-  const auto base_delay = config.retry_delay;
-  const auto max_retry_after = config.max_retry_after;
+RestConfig quote_config(RestConfig config) {
   config.strict_l1_parsing = true;
   config.max_retries = 0;
-  const RestClient client(std::move(config), std::move(transport));
+  return config;
+}
+}  // namespace
+
+QuotePoller::QuotePoller(RestConfig config, std::shared_ptr<HttpTransport> transport)
+    : base_delay_(config.retry_delay), max_retry_after_(config.max_retry_after),
+      client_(quote_config(std::move(config)), std::move(transport)) {}
+
+void QuotePoller::run(std::stop_token stop, const std::string& symbol, Milliseconds interval,
+                      std::size_t max_requests, QuoteSink sink,
+                      std::function<bool()> before_request) const {
   std::condition_variable_any wait;
   std::mutex mutex;
   unsigned exponent = 0;
@@ -53,7 +56,7 @@ void poll_quotes(std::stop_token stop, RestConfig config, const std::string& sym
     if (stop.stop_requested()) return;
 
     const auto started = std::chrono::steady_clock::now();
-    const auto result = client.get_quote(symbol);
+    const auto result = client_.get_quote(symbol);
     const auto latency = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started);
     if (!sink(result, latency)) return;
@@ -64,7 +67,7 @@ void poll_quotes(std::stop_token stop, RestConfig config, const std::string& sym
       exponent = 0;
     } else {
       if (terminal_quote_error(result.error())) return;
-      delay = std::max(delay, failure_delay(result.error(), base_delay, max_retry_after, exponent));
+      delay = std::max(delay, failure_delay(result.error(), base_delay_, max_retry_after_, exponent));
       exponent = std::min(exponent + 1, kMaxBackoffExponent);
     }
 

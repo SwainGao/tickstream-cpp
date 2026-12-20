@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +20,38 @@
 #include "util.hpp"
 
 namespace tickstream {
+
+struct RestConnectionPool::Impl {
+  struct Binding {
+    std::string api_key;
+    std::string base_url;
+    detail::CurlTransportOptions options;
+    std::shared_ptr<detail::CurlHttpTransport> transport;
+  };
+
+  std::shared_ptr<detail::CurlHttpTransport> transport_for(
+      const RestConfig& config, const detail::CurlTransportOptions& opts) {
+    {
+      std::lock_guard lock(mu);
+      if (!binding) {
+        binding.emplace(Binding{config.api_key, config.base_url, opts,
+                                detail::make_rest_curl_transport(opts)});
+        return binding->transport;
+      }
+      if (binding->api_key == config.api_key && binding->base_url == config.base_url &&
+          binding->options == opts) {
+        return binding->transport;
+      }
+    }
+    return detail::make_rest_curl_transport(opts);
+  }
+
+  std::mutex mu;
+  std::optional<Binding> binding;
+};
+
+RestConnectionPool::RestConnectionPool() : impl_(std::make_unique<Impl>()) {}
+RestConnectionPool::~RestConnectionPool() = default;
 
 const char* option_request_wire_name(OptionRequest type) noexcept {
   switch (type) {
@@ -659,15 +692,30 @@ class RestClientImpl {
       const char* env = std::getenv("TICKSTREAM_API_KEY");
       if (env) config_.api_key = env;
     }
+    if (config_.api_key.empty()) {
+      auth_error_ = "missing api_key (and TICKSTREAM_API_KEY is not set)";
+    } else if (has_crlf(config_.api_key)) {
+      auth_error_ = "invalid api_key: contains CR/LF";
+    }
+    while (!config_.base_url.empty() && config_.base_url.back() == '/') config_.base_url.pop_back();
     if (!transport_) {
       CurlTransportOptions opts;
       opts.timeout = config_.timeout;
       opts.connect_timeout = config_.connect_timeout;
       opts.ca_file = config_.ca_file;
       opts.max_response_bytes = config_.max_response_bytes;
-      transport_ = make_curl_transport(opts);
+      opts.max_idle_age = config_.max_idle_age;
+      opts.tcp_keepalive = config_.tcp_keepalive;
+      opts.protocol = config_.protocol;
+      auto curl = config_.connection_pool
+                      ? config_.connection_pool->impl_->transport_for(config_, opts)
+                      : make_rest_curl_transport(opts);
+      if (config_.on_transfer) timing_transport_ = curl.get();
+      transport_ = std::move(curl);
     }
-    while (!config_.base_url.empty() && config_.base_url.back() == '/') config_.base_url.pop_back();
+    // The bound transport now owns the sockets the client needs; don't pin an
+    // unrelated pool through a mismatched configuration or custom transport.
+    config_.connection_pool.reset();
   }
 
   const RestConfig& config() const noexcept { return config_; }
@@ -675,25 +723,22 @@ class RestClientImpl {
   Result<HttpResponse> perform(std::string_view method, std::string_view path,
                                const QueryBuilder& query, std::string_view body, bool with_auth,
                                RestMeta& meta) const {
-    if (with_auth) {
-      if (config_.api_key.empty()) {
-        return config_error("missing api_key (and TICKSTREAM_API_KEY is not set)");
-      }
-      if (has_crlf(config_.api_key)) {
-        return config_error("invalid api_key: contains CR/LF");
-      }
-    }
+    if (with_auth && auth_error_) return config_error(auth_error_);
 
     HttpRequest req;
     req.method.assign(method);
-    req.url = config_.base_url;
-    if (!path.empty() && path.front() != '/') req.url.push_back('/');
+    const bool needs_slash = !path.empty() && path.front() != '/';
+    req.url.reserve(config_.base_url.size() + needs_slash + path.size() +
+                    (query.out.empty() ? 0 : 1 + query.out.size()));
+    req.url.assign(config_.base_url);
+    if (needs_slash) req.url.push_back('/');
     req.url.append(path);
     if (!query.out.empty()) {
       req.url.push_back('?');
       req.url += query.out;
     }
     req.body.assign(body);
+    req.headers.reserve(2 + with_auth + !body.empty());
     if (with_auth) {
       req.headers.emplace_back("Authorization", "Bearer " + config_.api_key);
     }
@@ -701,7 +746,8 @@ class RestClientImpl {
     if (!body.empty()) {
       req.headers.emplace_back("Content-Type", "application/json");
     }
-    req.headers.emplace_back("User-Agent", std::string("tickstream-cpp/") + version());
+    static const auto user_agent = std::string("tickstream-cpp/") + version();
+    req.headers.emplace_back("User-Agent", user_agent);
 
     // Only retry idempotent GET requests; never auto-retry POST (e.g. order execution).
     const bool can_retry = (req.method == "GET");
@@ -710,7 +756,7 @@ class RestClientImpl {
     for (std::uint32_t attempt = 0;; ++attempt) {
       // The previous response has been destroyed before waiting.
       if (attempt != 0) std::this_thread::sleep_for(retry_delay);
-      auto result = transport_->perform(req);
+      auto result = perform_attempt(req, attempt);
       if (!result.ok()) {
         const auto cat = result.error().category;
         if (can_retry && attempt < config_.max_retries &&
@@ -792,8 +838,26 @@ class RestClientImpl {
   }
 
  private:
+  Result<HttpResponse> perform_attempt(const HttpRequest& request, std::uint32_t attempt) const {
+    if (!timing_transport_) return transport_->perform(request);
+    std::optional<RestTransfer> transfer;
+    auto result = timing_transport_->perform_timed(request, transfer);
+    // The easy handle has been reset and returned to its pool before calling
+    // application code. A hook cannot make a transfer fail or change retries.
+    if (transfer) {
+      transfer->attempt = std::uint64_t{attempt} + 1;
+      try {
+        config_.on_transfer(*transfer);
+      } catch (...) {
+      }
+    }
+    return result;
+  }
+
   RestConfig config_;
   std::shared_ptr<HttpTransport> transport_;
+  CurlHttpTransport* timing_transport_ = nullptr;  // Borrowed from transport_.
+  const char* auth_error_ = nullptr;
 };
 
 }  // namespace detail

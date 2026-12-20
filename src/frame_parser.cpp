@@ -1011,8 +1011,7 @@ struct JsonScanner {
     p += N - 1;
     return true;
   }
-  bool string(std::string_view& out) noexcept {
-    ws();
+  bool compact_string(std::string_view& out) noexcept {
     if (p >= e || *p != '"') return false;
     ++p;
     const char* start = p;
@@ -1025,6 +1024,10 @@ struct JsonScanner {
     out = std::string_view(start, static_cast<std::size_t>(p - start));
     ++p;
     return true;
+  }
+  bool string(std::string_view& out) noexcept {
+    ws();
+    return compact_string(out);
   }
   bool boolean(bool& out) noexcept {
     ws();
@@ -1144,10 +1147,7 @@ struct JsonScanner {
   }
 };
 
-bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
-  JsonScanner s{data + 15, data + len};  // after {"type":"tick",
-  Tick t;
-  std::string_view side_s;
+bool parse_tick_fields(JsonScanner& s, Tick& t, std::string_view& side_s) noexcept {
   for (;;) {
     s.ws();
     if (s.e - s.p < 2) return false;
@@ -1193,9 +1193,37 @@ bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexce
     if (delimiter == '}') break;
     if (delimiter != ',') return false;
   }
+  return true;
+}
+
+bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
+  JsonScanner s{data + 15, data + len};  // after {"type":"tick",
+  Tick t;
+  std::string_view side;
+
+  // Consume the usual wire order without the per-field key dispatch. If the
+  // layout changes, continue with the unordered scanner at the first mismatch.
+  auto field = [&](const auto& key, auto&& read, bool last = false) {
+    const char* start = s.p;
+    if (s.key(key) && read() && s.p != s.e && (*s.p == ',' || (last && *s.p == '}'))) {
+      ++s.p;
+      return true;
+    }
+    s.p = start;
+    return false;
+  };
+  const bool ordered =
+      field("\"symbol\":", [&] { return s.compact_string(t.symbol); }) &&
+      field("\"price\":", [&] { return parse_double_exact(s.p, s.e, t.price); }) &&
+      field("\"size\":", [&] { return parse_int_exact(s.p, s.e, t.size); }) &&
+      field("\"side\":", [&] { return s.compact_string(side); }) &&
+      field("\"exch\":", [&] { return s.compact_string(t.exch); }) &&
+      field("\"ts\":", [&] { return parse_int_exact(s.p, s.e, t.ts); }) &&
+      field("\"tsu\":", [&] { return parse_int_exact(s.p, s.e, t.tsu); }, true);
+  if ((!ordered || s.p[-1] != '}') && !parse_tick_fields(s, t, side)) return false;
   s.ws();
   if (s.p != s.e) return false;
-  t.side = side_from(side_s);
+  t.side = side_from(side);
   t.raw = std::string_view(data, len);
   out.clear();
   out.kind = FrameKind::Tick;

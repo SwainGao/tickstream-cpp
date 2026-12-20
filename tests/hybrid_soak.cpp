@@ -1,4 +1,4 @@
-// Standalone loopback soak. Arguments: trades per session, optional session count.
+// Standalone loopback soak. Arguments: [--strategy] [trades] [sessions].
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,6 +12,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <boost/asio.hpp>
 #include <boost/beast/http.hpp>
@@ -31,6 +32,7 @@ using namespace tickstream;
 
 constexpr auto kPollInterval = 25ms;
 constexpr auto kDeadline = 70s;
+constexpr auto kReadInterval = 100us;
 constexpr auto kKey = "loopback-soak";
 
 void require(bool condition, const char* message) {
@@ -219,7 +221,7 @@ class Loopback {
   std::thread worker_;
 };
 
-void run(std::uint64_t count) {
+void run(std::uint64_t count, bool strategy) {
   const auto start = Clock::now();
   const auto deadline = start + kDeadline;
   Probe probe(count);
@@ -267,15 +269,23 @@ void run(std::uint64_t count) {
         probe.quotes.store(n);
       });
   constexpr std::size_t kReaders = 4;
-  struct Reads { std::uint64_t all = 0, active = 0; };
+  // At most one sample per read interval; allow room for teardown, as well.
+  constexpr auto kSampleCapacity = (kDeadline + 10s) / kReadInterval;
+  struct Reads {
+    std::uint64_t all = 0, active = 0, ready = 0;
+    std::vector<std::int64_t> samples;
+  };
   std::array<Reads, kReaders> reads{};
+  if (strategy) {
+    for (auto& reader : reads) reader.samples.reserve(kSampleCapacity);
+  }
+  std::atomic<std::size_t> observed_ready{0};
   std::array<std::jthread, kReaders> readers;
   for (std::size_t i = 0; i < readers.size(); ++i) {
     readers[i] = std::jthread([&, i](std::stop_token stop) {
       auto& r = reads[i];
       MarketState previous;
-      while (!stop.stop_requested()) {
-        const auto state = client.snapshot();
+      const auto check = [&](const MarketState& state) {
         if (!probe.coherent(state) || state.tick_count < previous.tick_count ||
             state.quote_successes < previous.quote_successes ||
             (state.stopped && (state.connected || state.subscribed || state.ready()))) {
@@ -283,8 +293,27 @@ void run(std::uint64_t count) {
         }
         if (state.tick_count > 0 && state.tick_count < count) ++r.active;
         previous = state;
+      };
+      while (!stop.stop_requested()) {
+        if (strategy) {
+          const auto begin = Clock::now();
+          const auto state = client.try_ready_snapshot();
+          const auto ns = duration_cast<nanoseconds>(Clock::now() - begin).count();
+          if (r.samples.size() == r.samples.capacity()) {
+            probe.fail("strategy sample capacity exceeded");
+            break;
+          }
+          r.samples.push_back(ns);
+          if (state) {
+            if (!state->ready() || !state->connected) probe.fail("strategy returned unready state");
+            check(*state);
+            if (++r.ready == 1) ++observed_ready;
+          }
+        } else {
+          check(client.snapshot());
+        }
         ++r.all;
-        std::this_thread::sleep_for(100us);
+        std::this_thread::sleep_for(kReadInterval);
       }
     });
   }
@@ -294,7 +323,8 @@ void run(std::uint64_t count) {
     const auto state = client.snapshot();
     if (state.failure != HybridFailure::None) probe.fail("SDK reported a hybrid failure");
     return probe.error.load() != nullptr ||
-           (probe.ticks >= count && probe.quotes >= probe.expected_quotes && state.polling_done);
+           (probe.ticks >= count && probe.quotes >= probe.expected_quotes && state.polling_done &&
+            (!strategy || observed_ready == kReaders));
   });
   if (!finished || probe.error.load()) server.check_server_errors();
   require(finished, "timed out awaiting ordered trades and complete REST polling");
@@ -318,14 +348,33 @@ void run(std::uint64_t count) {
           probe.quotes == probe.expected_quotes, "stop changed final accounting or left a connection active");
   std::uint64_t reader_total = 0;
   for (const auto& reader : reads) {
-    require(reader.active > 0, "snapshot reader did not observe live delivery");
+    if (!strategy) require(reader.active > 0, "snapshot reader did not observe live delivery");
     reader_total += reader.all;
   }
   std::cout << "PASS trades=" << probe.ticks.load() << " quotes=" << probe.quotes.load()
             << " ticks_during_first_rest=" << probe.first_rest_ticks.load()
-            << " snapshot_readers=" << kReaders << " snapshots=" << reader_total
+            << (strategy ? " strategy_readers=" : " snapshot_readers=") << kReaders
+            << " snapshots=" << reader_total
             << " elapsed_ms=" << duration_cast<milliseconds>(stop_started - start).count()
             << " stop_ms=" << stop_elapsed.count() << '\n';
+  if (strategy) {
+    require(!client.try_ready_snapshot(), "stopped strategy returned ready state");
+    std::vector<std::int64_t> samples;
+    samples.reserve(reader_total);
+    std::uint64_t ready = 0;
+    for (const auto& reader : reads) {
+      samples.insert(samples.end(), reader.samples.begin(), reader.samples.end());
+      ready += reader.ready;
+    }
+    std::sort(samples.begin(), samples.end());
+    const auto percentile = [&](std::size_t p) {
+      return samples[(p * samples.size() + 99) / 100 - 1];
+    };
+    std::cout << "try_ready_snapshot samples=" << samples.size() << " ready=" << ready
+              << " unavailable=" << (reader_total - ready) << " p50_ns=" << percentile(50)
+              << " p95_ns=" << percentile(95) << " p99_ns=" << percentile(99)
+              << " max_ns=" << samples.back() << '\n';
+  }
 }
 }  // namespace
 
@@ -336,15 +385,20 @@ int main(int argc, char** argv) {
     if (error != std::errc{} || end != raw.data() + raw.size()) count = 0;
     return count;
   };
+  const bool strategy = argc > 1 && std::string_view(argv[1]) == "--strategy";
+  if (strategy) {
+    --argc;
+    ++argv;
+  }
   const auto count = argc > 1 ? number(argv[1]) : 100000;
   const auto sessions = argc > 2 ? number(argv[2]) : 1;
   if (argc > 3 || count < 256 || count > 10'000'000 || !sessions || sessions > 1000) {
-    std::cerr << "usage: tickstream_hybrid_soak [trades: 256..10000000] [sessions: 1..1000]\n";
+    std::cerr << "usage: tickstream_hybrid_soak [--strategy] [trades: 256..10000000] [sessions: 1..1000]\n";
     return 2;
   }
   try {
     for (std::uint64_t i = 0; i < sessions; ++i) {
-      run(count);
+      run(count, strategy);
       std::cout.flush();
     }
   } catch (const std::exception& error) {

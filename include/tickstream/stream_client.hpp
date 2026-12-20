@@ -57,6 +57,34 @@ struct StreamConfig {
   /// Extra HTTP headers sent with the WebSocket upgrade request.
   std::vector<std::pair<std::string, std::string>> extra_headers;
   std::string user_agent;
+  /// Poll instead of sleeping for I/O while connecting or connected. Can use
+  /// one full CPU core per client even on a quiet stream. Sleeps during backoff.
+  bool busy_poll = false;
+};
+
+/// Time spent in one connection stage, including its completion on the I/O thread.
+struct ConnectStageTiming {
+  enum class Status : std::uint8_t { NotReached, NotApplicable, Succeeded, Failed };
+  Status status = Status::NotReached;
+  std::chrono::nanoseconds elapsed{};  // zero when not reached or not applicable
+};
+
+/// Monotonic durations for one WebSocket connection attempt. Total includes local
+/// setup between stages but excludes reconnect backoff and user callbacks.
+struct ConnectTiming {
+  enum class Outcome : std::uint8_t { Connected, Failed, TimedOut };
+  std::uint32_t attempt = 0;  // same 1-based counter as ConnectionEvent
+  bool reconnect = false;    // attempt > 1, including retries after an initial failure
+  Outcome outcome = Outcome::Failed;
+  ConnectStageTiming dns;  // async resolver, including cached or numeric results
+  ConnectStageTiming tcp;
+  ConnectStageTiming tls;  // NotApplicable for ws://
+  ConnectStageTiming ws_upgrade;
+  std::chrono::nanoseconds total{};
+  /// OpenSSL accepted a cached session for this attempt; the peer can decline it.
+  bool tls_resumption_attempted = false;
+  /// True only when SSL_session_reused reports reuse after a successful TLS handshake.
+  bool tls_session_reused = false;
 };
 
 /// Callbacks invoked on the client's single I/O thread, in frame order.
@@ -96,6 +124,10 @@ struct StreamHandlers {
   std::function<void(const ConnectionEvent&)> on_connection;
   /// Invoked for valid JSON frames whose `type` is not recognized.
   std::function<void(std::string_view raw)> on_unknown;
+  /// Optional, once per completed upgrade or connection failure, after on_connection.
+  /// No callback for configuration errors or when the caller stops the client
+  /// before the timing callback is dispatched.
+  std::function<void(const ConnectTiming&)> on_connect_timing;
 };
 
 /// Handle to one subscription; invalid when its `valid()` is false.

@@ -197,7 +197,16 @@ class StreamClientImpl {
       // cancelled operations before a new session can use this context.
       for (;;) {
         try {
-          io_.run();
+          if (cfg_.busy_poll) {
+            // Block between attempts and drain cancelled operations on shutdown.
+            // Only the I/O thread changes active_conn_; an idle poll returning
+            // zero is not a disconnect.
+            while (io_.run_one() != 0) {
+              while (active_conn_) io_.poll();
+            }
+          } else {
+            io_.run();
+          }
           break;
         } catch (const std::exception& e) {
           if (!stopped_) {
@@ -269,6 +278,47 @@ class StreamClientImpl {
   StreamStats stats() const { return stats_.snapshot(); }
 
  private:
+  struct ConnectMeasurement {
+    using Clock = std::chrono::steady_clock;
+    using Stage = ConnectStageTiming ConnectTiming::*;
+    using Status = ConnectStageTiming::Status;
+
+    ConnectMeasurement(std::uint32_t attempt, bool tls) noexcept {
+      event.attempt = attempt;
+      event.reconnect = attempt > 1;
+      if (!tls) event.tls.status = Status::NotApplicable;
+    }
+
+    void begin_stage(Stage member) noexcept {
+      stage = member;
+      stage_begin = Clock::now();
+    }
+
+    void finish_stage(Status status = Status::Succeeded,
+                      Clock::time_point now = Clock::now()) noexcept {
+      auto& entry = event.*stage;
+      entry.status = status;
+      entry.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - stage_begin);
+      stage = nullptr;
+    }
+
+    ConnectTiming finish(ConnectTiming::Outcome outcome) noexcept {
+      const auto now = Clock::now();
+      if (stage) {
+        const bool connected = outcome == ConnectTiming::Outcome::Connected;
+        finish_stage(connected ? Status::Succeeded : Status::Failed, now);
+      }
+      event.outcome = outcome;
+      event.total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - begin);
+      return event;
+    }
+
+    ConnectTiming event;
+    Clock::time_point begin = Clock::now();
+    Clock::time_point stage_begin{};
+    Stage stage = nullptr;
+  };
+
   struct Connection : std::enable_shared_from_this<Connection> {
     std::uint64_t id = 0;
     tcp::resolver resolver;
@@ -278,9 +328,17 @@ class StreamClientImpl {
     std::deque<std::string> write_queue;
     websocket::close_reason peer_close;
     bool write_in_progress = false;
+    std::optional<ConnectMeasurement> timing;
 
     Connection(std::uint64_t conn_id, asio::io_context& io) : id(conn_id), resolver(io) {
       read_buf.reserve(65536);
+    }
+
+    std::optional<ConnectTiming> finish_timing(ConnectTiming::Outcome outcome) noexcept {
+      if (!timing) return std::nullopt;
+      const auto event = timing->finish(outcome);
+      timing.reset();
+      return event;
     }
   };
 
@@ -331,6 +389,9 @@ class StreamClientImpl {
     };
     hooks.close_transport = [this] { close_transport(); };
     hooks.on_connection = [this](const ConnectionEvent& ev) {
+      if (ev.phase == ConnectionEvent::Phase::Connecting && handlers_.on_connect_timing) {
+        connect_attempt_ = ev.attempt;
+      }
       invoke([&] { call_handler(handlers_.on_connection, ev); });
     };
     hooks.on_frame = [this](ParsedFrame& frame) { dispatch_frame(frame); };
@@ -432,11 +493,12 @@ class StreamClientImpl {
     active_conn_ = conn;
 
     const StreamConfig& cfg = engine_->config();
+    if (handlers_.on_connect_timing) conn->timing.emplace(connect_attempt_, cfg.tls);
     if (cfg.connect_timeout.count() > 0) {
       connect_timer_.expires_after(cfg.connect_timeout);
       connect_timer_.async_wait([this, conn](beast::error_code ec) {
         if (!ec && !stopped_ && conn == active_conn_) {
-          handle_connect_failed(conn, "connect_timeout");
+          handle_connect_failed(conn, "connect_timeout", ConnectTiming::Outcome::TimedOut);
         }
       });
     }
@@ -454,21 +516,27 @@ class StreamClientImpl {
   void start_connect(const std::shared_ptr<Connection>& conn, Ws& ws) {
     const StreamConfig& cfg = engine_->config();
     const std::string port = std::to_string(cfg.port);
+    if (conn->timing) conn->timing->begin_stage(&ConnectTiming::dns);
     conn->resolver.async_resolve(
         cfg.host, port,
         [this, conn, &ws](beast::error_code ec, tcp::resolver::results_type results) {
           if (stopped_ || conn != active_conn_) return;
           if (ec) {
-            handle_connect_failed(conn, ec.message());
+            handle_connect_failed(conn, ec);
             return;
+          }
+          if (conn->timing) {
+            conn->timing->finish_stage();
+            conn->timing->begin_stage(&ConnectTiming::tcp);
           }
           beast::get_lowest_layer(ws).async_connect(
               results, [this, conn, &ws](beast::error_code ec2, const tcp::endpoint&) {
                 if (stopped_ || conn != active_conn_) return;
                 if (ec2) {
-                  handle_connect_failed(conn, ec2.message());
+                  handle_connect_failed(conn, ec2);
                   return;
                 }
+                if (conn->timing) conn->timing->finish_stage();
                 apply_socket_options(ws);
                 continue_handshake(conn, ws);
               });
@@ -498,14 +566,21 @@ class StreamClientImpl {
       }
       ws.next_layer().set_verify_callback(ssl::host_name_verification(cfg.host));
       if (cached_session_) {
-        SSL_set_session(ws.next_layer().native_handle(), cached_session_);
+        const bool attached = SSL_set_session(ws.next_layer().native_handle(), cached_session_) == 1;
+        if (conn->timing) conn->timing->event.tls_resumption_attempted = attached;
       }
+      if (conn->timing) conn->timing->begin_stage(&ConnectTiming::tls);
       ws.next_layer().async_handshake(
           ssl::stream_base::client, [this, conn, &ws](beast::error_code ec) {
             if (stopped_ || conn != active_conn_) return;
             if (ec) {
-              handle_connect_failed(conn, ec.message());
+              handle_connect_failed(conn, ec);
               return;
+            }
+            if (conn->timing) {
+              conn->timing->finish_stage();
+              conn->timing->event.tls_session_reused =
+                  SSL_session_reused(ws.next_layer().native_handle()) != 0;
             }
             websocket_handshake(conn, ws);
           });
@@ -540,10 +615,12 @@ class StreamClientImpl {
     const std::string target = engine_->build_target();
     ws.binary(false);
     auto response = std::make_shared<websocket::response_type>();
+    if (conn->timing) conn->timing->begin_stage(&ConnectTiming::ws_upgrade);
     ws.async_handshake(*response, host, target, [this, conn, &ws, response](beast::error_code ec) {
       if (stopped_ || conn != active_conn_) return;
       if (ec) {
-        handle_connect_failed(conn, upgrade_failure(*response, ec));
+        const auto timing = conn->finish_timing(ConnectTiming::Outcome::Failed);
+        handle_connect_failed(conn, upgrade_failure(*response, ec), timing);
         return;
       }
       handle_opened(conn, ws);
@@ -552,8 +629,10 @@ class StreamClientImpl {
 
   template <class Ws>
   void handle_opened(const std::shared_ptr<Connection>& conn, Ws& ws) {
+    const auto timing = conn->finish_timing(ConnectTiming::Outcome::Connected);
     connect_timer_.cancel();
     if (engine_) engine_->on_opened();
+    if (timing && !stopped_) call_handler(handlers_.on_connect_timing, *timing);
     if (!stopped_ && conn == active_conn_) start_read(conn, ws);
   }
 
@@ -585,10 +664,22 @@ class StreamClientImpl {
                   });
   }
 
-  void handle_connect_failed(const std::shared_ptr<Connection>& conn, const std::string& reason) {
+  void handle_connect_failed(const std::shared_ptr<Connection>& conn, beast::error_code ec) {
+    const auto timing = conn->finish_timing(ConnectTiming::Outcome::Failed);
+    handle_connect_failed(conn, ec.message(), timing);
+  }
+
+  void handle_connect_failed(const std::shared_ptr<Connection>& conn, std::string_view reason,
+                             ConnectTiming::Outcome outcome) {
+    handle_connect_failed(conn, reason, conn->finish_timing(outcome));
+  }
+
+  void handle_connect_failed(const std::shared_ptr<Connection>& conn, std::string_view reason,
+                             const std::optional<ConnectTiming>& timing) {
     if (conn != active_conn_) return;
     close_transport();
     if (engine_) engine_->on_open_failed(reason);
+    if (timing && !stopped_) call_handler(handlers_.on_connect_timing, *timing);
   }
 
   void handle_closed(const std::shared_ptr<Connection>& conn, int close_code,
@@ -682,6 +773,7 @@ class StreamClientImpl {
   SSL_SESSION* cached_session_ = nullptr;
   std::shared_ptr<Connection> active_conn_;
   std::uint64_t next_conn_id_ = 0;
+  std::uint32_t connect_attempt_ = 0;
   bool stopped_ = false;
   bool need_restart_ = false;
   std::atomic<std::uint64_t> next_sub_id_{0};

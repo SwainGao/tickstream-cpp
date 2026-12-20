@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -45,9 +46,38 @@ class HybridImpl {
 
   ~HybridImpl() { stop(); }
 
-  bool start() {
-    if (started_ || cancel_.stop_requested()) return false;
-    started_ = true;
+  Result<SymbolInfo> prepare() {
+    if (started_ || prepared_ || cancel_.stop_requested())
+      return Error{ErrorCategory::Config, 0, "invalid_state",
+                   "prepare requires a new session", "", {}, {}};
+    if (!validate())
+      return Error{ErrorCategory::Config, 0, "config_error", "invalid hybrid config", "", {}, {}};
+    prepared_.emplace(config_.rest);
+    HandlerScope scope(this);  // A transfer observer may request stop().
+    auto result = prepared_->symbols();
+    if (!result) {
+      fail(result.error().category == ErrorCategory::Config
+               ? HybridFailure::Config : HybridFailure::Preparation);
+      return std::move(result).error();
+    }
+    SymbolInfo* match = nullptr;
+    for (auto& row : result->futures) {
+      if (row.symbol != config_.symbol) continue;
+      if (match) {
+        match = nullptr;
+        break;
+      }
+      match = &row;
+    }
+    if (!match || match->contract.empty()) {
+      fail(HybridFailure::Preparation);
+      return Error{ErrorCategory::Parse, result->meta.status, "invalid_mapping",
+                   "expected one futures mapping with a contract", "", {}, {}};
+    }
+    return std::move(*match);
+  }
+
+  bool validate() {
     const auto& c = config_;
     if (c.symbol.empty() || !std::ranges::all_of(c.symbol, is_ascii_alnum) ||
         c.stream.api_key != c.rest.api_key || has_crlf(c.stream.api_key) ||
@@ -58,6 +88,13 @@ class HybridImpl {
       fail(HybridFailure::Config);
       return false;
     }
+    return true;
+  }
+
+  bool start() {
+    if (started_ || cancel_.stop_requested() || callback_owner_ == this) return false;
+    started_ = true;
+    if (!validate()) return false;
     stream_.start();
     if (cancel_.stop_requested()) return false;
     worker_ = std::thread([this] { run_quotes(); });
@@ -75,11 +112,20 @@ class HybridImpl {
     if (callback_owner_ == this) return;
     stream_.stop();
     if (worker_.joinable()) worker_.join();
+    prepared_.reset();
   }
 
   MarketState snapshot() const {
     std::lock_guard lock(mu_);
     return snapshot_locked();
+  }
+
+  std::optional<MarketState> try_ready_snapshot() const {
+    std::unique_lock lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock() || cancel_.stop_requested()) return std::nullopt;
+    auto current = snapshot_locked();
+    if (!current.connected || !current.ready()) return std::nullopt;
+    return current;
   }
 
  private:
@@ -112,20 +158,38 @@ class HybridImpl {
 
   StreamHandlers handlers() {
     StreamHandlers h;
+    if (config_.on_connect_timing) {
+      h.on_connect_timing = [this](const ConnectTiming& timing) {
+        HandlerScope scope(this);
+        config_.on_connect_timing(timing);
+        if (cancel_.stop_requested()) {
+          stream_.stop();
+        } else if (!config_.stream.auto_reconnect &&
+                   timing.outcome != ConnectTiming::Outcome::Connected) {
+          fail(HybridFailure::Stream);
+        }
+      };
+    }
     h.on_connection = [this](const ConnectionEvent& ev) {
       if (ev.phase == ConnectionEvent::Phase::Connecting) return;
       const bool up = ev.phase == ConnectionEvent::Phase::Connected;
+      bool was_up;
       {
         std::lock_guard lock(mu_);
         if (cancel_.stop_requested()) return;
         confirm_by_ = steady_clock::now() + config_.subscription_timeout;
         auto& s = state_.value;
+        was_up = s.connected;
         s.connected = up;
         s.subscribed = welcome_ = false;
         if (!up) invalidate_locked();
         gate_.notify_one();
       }
-      if (!up && !config_.stream.auto_reconnect && !cancel_.stop_requested())
+      // A failed handshake reports its timing right after Disconnected.
+      // Stopping here would suppress it. A previously open socket has
+      // already reported its timing and has no such follow-up.
+      if (!up && !config_.stream.auto_reconnect && !cancel_.stop_requested() &&
+          (was_up || !config_.on_connect_timing))
         fail(HybridFailure::Stream);
     };
     h.on_welcome = [this](const Welcome& w) {
@@ -232,7 +296,6 @@ class HybridImpl {
         const auto captured = snapshot_locked();
         lock.unlock();
         try {
-          HandlerScope scope(this);
           on_quote_(captured);
           if (cancel_.stop_requested()) stream_.stop();
         } catch (...) {
@@ -243,8 +306,12 @@ class HybridImpl {
       return true;
     };
     try {
-      poll_quotes(token, config_.rest, config_.symbol, config_.quote_interval,
-                  config_.max_quotes, {}, publish, before);
+      // The mapping GET completed before this thread was started. Move the
+      // same client here, retaining even a private connection across the gate.
+      auto poller = prepared_ ? std::move(*prepared_) : QuotePoller(config_.rest);
+      HandlerScope scope(this);  // Includes the optional REST observer.
+      poller.run(token, config_.symbol, config_.quote_interval, config_.max_quotes, publish, before);
+      if (token.stop_requested()) stream_.stop();
     } catch (...) {
       fail(HybridFailure::Quote);
     }
@@ -262,6 +329,7 @@ class HybridImpl {
   std::uint64_t epoch_ = 0;
   bool welcome_ = false, started_ = false;
   std::stop_source cancel_;
+  std::optional<QuotePoller> prepared_;
   std::thread worker_;
   StreamClient stream_;
 };
@@ -272,7 +340,11 @@ HybridClient::HybridClient(HybridConfig config, TickHandler on_tick, QuoteHandle
     : impl_(std::make_unique<detail::HybridImpl>(std::move(config), std::move(on_tick),
                                                  std::move(on_quote))) {}
 HybridClient::~HybridClient() = default;
+Result<SymbolInfo> HybridClient::prepare() { return impl_->prepare(); }
 bool HybridClient::start() { return impl_->start(); }
 void HybridClient::stop() { impl_->stop(); }
 MarketState HybridClient::snapshot() const { return impl_->snapshot(); }
+std::optional<MarketState> HybridClient::try_ready_snapshot() const {
+  return impl_->try_ready_snapshot();
+}
 }  // namespace tickstream

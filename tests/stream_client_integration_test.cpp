@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <boost/beast/websocket.hpp>
 
 #include "tickstream/stream_client.hpp"
+#include "tickstream/tick_queue.hpp"
 
 namespace {
 
@@ -30,15 +32,23 @@ using tcp = asio::ip::tcp;
 
 class LocalServer {
  public:
-  LocalServer() : acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
+  enum class Script { Reconnect, QueuePressure };
+
+  explicit LocalServer(Script script = Script::Reconnect)
+      : acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)),
+        script_(script) {
     port_ = acceptor_.local_endpoint().port();
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+      accept(0);
+      ioc_.run();
+    });
   }
 
-  ~LocalServer() {
+  ~LocalServer() { stop(); }
+
+  void stop() {
     stop_ = true;
-    beast::error_code ec;
-    acceptor_.close(ec);
+    ioc_.stop();
     if (thread_.joinable()) thread_.join();
   }
 
@@ -65,6 +75,35 @@ class LocalServer {
     cv.notify_all();
   }
 
+  void serve_queue_pressure(websocket::stream<tcp::socket>& ws) {
+    beast::flat_buffer buf;
+    auto read = [&](std::string& msg) {
+      buf.clear();
+      beast::error_code ec;
+      ws.read(buf, ec);
+      if (ec) return false;
+      msg = beast::buffers_to_string(buf.data());
+      record(msg);
+      return true;
+    };
+    std::string msg;
+    if (!read(msg)) return;  // Wait for the subscription before sending data.
+    send_text(ws, R"({"type":"tick","symbol":"ES","price":5283.25,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})");
+    send_text(ws, R"({"type":"tick","symbol":"SI","price":31.75,"size":7,"side":"sell","exch":"COMEX","ts":1749556801,"tsu":1749556801123456})");
+    send_text(ws, R"({"type":"tick","symbol":"ES","price":5284,"size":1,"side":"sell","exch":"CME","ts":1749556802,"tsu":1749556802210000})");
+    send_text(ws, R"({"type":"ping","id":42})");
+    bool sent_warning = false;
+    // Read through disconnect to catch unexpected outbound application frames.
+    while (read(msg)) {
+      if (!sent_warning && msg == R"({"op":"pong","id":42})") {
+        sent_warning = true;
+        // Callback stop on the warning must also suppress the rest of this batch.
+        send_text(ws, R"([{"type":"warning","warning":{"code":"ticks_lagged","dropped":12}},)"
+                      R"({"type":"tick","symbol":"ES","price":5285,"size":2,"side":"buy","exch":"CME","ts":1749556803}])");
+      }
+    }
+  }
+
   void serve_connection(websocket::stream<tcp::socket>& ws, int index) {
     {
       std::lock_guard<std::mutex> lock(mu);
@@ -72,6 +111,11 @@ class LocalServer {
     }
     cv.notify_all();
     send_text(ws, R"({"type":"welcome","plan":"test","capabilities":["ticks","book"],"subscribed":[]})");
+
+    if (script_ == Script::QueuePressure) {
+      serve_queue_pressure(ws);
+      return;
+    }
 
     if (index == 0) {
       // Read the two subscribe frames, then push data, then drop the socket.
@@ -119,21 +163,21 @@ class LocalServer {
     }
   }
 
-  void run() {
-    for (int i = 0; i < 2 && !stop_; ++i) {
-      tcp::socket sock(ioc_);
-      beast::error_code ec;
-      acceptor_.accept(sock, ec);
-      if (ec) return;
+  void accept(int index) {
+    // A pending accept must not prevent teardown when the client fails to connect.
+    acceptor_.async_accept([this, index](beast::error_code ec, tcp::socket sock) {
+      if (ec || stop_) return;
       websocket::stream<tcp::socket> ws(std::move(sock));
       ws.accept(ec);
       if (ec) return;
-      serve_connection(ws, i);
-    }
+      serve_connection(ws, index);
+      if (script_ == Script::Reconnect && index == 0 && !stop_) accept(1);
+    });
   }
 
   asio::io_context ioc_;
   tcp::acceptor acceptor_;
+  Script script_;
   std::uint16_t port_ = 0;
   std::thread thread_;
 };
@@ -322,3 +366,97 @@ TEST(StreamClientIntegration, RttProbeRoundTrip) {
   client.stop();
   EXPECT_TRUE(served);
 }
+
+class StreamClientQueueHandoff : public testing::TestWithParam<bool> {};
+
+TEST_P(StreamClientQueueHandoff, FullQueueDoesNotStallWireOrCallbackStop) {
+  using namespace std::chrono_literals;
+  LocalServer server(LocalServer::Script::QueuePressure);
+  tickstream::TickQueue queue(2);
+  tickstream::StreamConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.host = "127.0.0.1";
+  cfg.port = server.port();
+  cfg.tls = false;
+  cfg.auto_reconnect = false;
+  cfg.ping_interval = 0ms;
+  if (GetParam()) cfg.busy_poll = true;
+  else EXPECT_FALSE(cfg.busy_poll);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool callback_stopped = false;
+  std::vector<bool> accepted;
+  std::vector<std::int64_t> received_ns;
+  tickstream::StreamClient* stream = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick& tick) {
+    accepted.push_back(queue.try_push(tick));
+    received_ns.push_back(tick.recv_ts_ns);
+  };
+  handlers.on_warning = [&](const tickstream::Warning& warning) {
+    EXPECT_EQ(warning.code, "ticks_lagged");
+    EXPECT_EQ(warning.dropped, 12);
+    EXPECT_EQ(queue.dropped_full(), 1u);
+    EXPECT_TRUE(queue.gap_detected());
+    queue.mark_gap();
+    stream->stop();
+    {
+      std::lock_guard lock(mu);
+      callback_stopped = true;
+    }
+    cv.notify_one();
+  };
+  {
+    tickstream::StreamClient client(cfg, std::move(handlers));
+    stream = &client;
+    client.start();
+    ASSERT_TRUE(client.subscribe(tickstream::Channel::Ticks, {"es", "si"}).valid());
+    {
+      // The consumer stays parked until the server sees a pong and the resulting
+      // warning returns from callback stop. The timeout only bounds test failure.
+      std::unique_lock lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return callback_stopped; }));
+    }
+    client.stop();
+    EXPECT_EQ(client.stats().parse_errors, 0u);
+  }
+  server.stop();
+  EXPECT_EQ(server.connections, 1);
+  EXPECT_EQ(server.received, (std::vector<std::string>{
+                                 R"({"op":"subscribe","channel":"ticks","symbols":["ES","SI"]})",
+                                 R"({"op":"pong","id":42})"}));
+  EXPECT_EQ(accepted, (std::vector<bool>{true, true, false}));
+  ASSERT_EQ(received_ns.size(), 3u);
+  EXPECT_EQ(queue.dropped_full(), 1u);
+  EXPECT_EQ(queue.dropped_oversize(), 0u);
+  EXPECT_TRUE(queue.gap_detected());
+
+  // Parse storage has now been reused and destroyed. Only the retained owned
+  // rows remain; dropping the third tick must not replace either of them.
+  const std::array expected{
+      tickstream::Tick{"ES", 5283.25, 3, tickstream::Side::Buy, "CME",
+                       1749556800, 1749556800412000, received_ns[0], {}},
+      tickstream::Tick{"SI", 31.75, 7, tickstream::Side::Sell, "COMEX",
+                       1749556801, 1749556801123456, received_ns[1], {}},
+  };
+  tickstream::QueuedTick row;
+  for (const auto& tick : expected) {
+    ASSERT_TRUE(queue.try_pop(row));
+    EXPECT_EQ(row.symbol(), tick.symbol);
+    EXPECT_EQ(row.exch(), tick.exch);
+    EXPECT_DOUBLE_EQ(row.price, tick.price);
+    EXPECT_EQ(row.size, tick.size);
+    EXPECT_EQ(row.side, tick.side);
+    EXPECT_EQ(row.ts, tick.ts);
+    EXPECT_EQ(row.tsu, tick.tsu);
+    EXPECT_EQ(row.recv_ts_ns, tick.recv_ts_ns);
+    EXPECT_GT(row.recv_ts_ns, 0);
+  }
+  EXPECT_FALSE(queue.try_pop(row));
+}
+
+INSTANTIATE_TEST_SUITE_P(DefaultAndBusyPoll, StreamClientQueueHandoff,
+                         testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "BusyPoll" : "Default";
+                         });

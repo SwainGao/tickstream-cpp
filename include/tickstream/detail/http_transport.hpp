@@ -3,11 +3,24 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "tickstream/error.hpp"
+
+namespace tickstream {
+struct RestTransfer;
+
+/// Protocol preference for the default REST transport.
+enum class RestProtocol {
+  Automatic,  ///< Leave negotiation to libcurl.
+  Http11,      ///< Request HTTP/1.1.
+  Http2Tls,    ///< Prefer HTTP/2 on HTTPS, allowing HTTP/1.1 fallback.
+  Http3Only,   ///< Require HTTP/3 on HTTPS, with no fallback.
+};
+}
 
 namespace tickstream::detail {
 
@@ -29,6 +42,11 @@ struct CurlTransportOptions {
   std::chrono::milliseconds connect_timeout{10000};
   std::string ca_file;
   std::size_t max_response_bytes = 64u * 1024u * 1024u;
+  std::chrono::seconds max_idle_age{0};
+  bool tcp_keepalive = false;
+  RestProtocol protocol = RestProtocol::Automatic;
+
+  bool operator==(const CurlTransportOptions&) const = default;
 };
 
 /// HTTP transport seam: the default implementation drives libcurl; tests inject
@@ -39,7 +57,15 @@ class HttpTransport {
   virtual Result<HttpResponse> perform(const HttpRequest& request) = 0;
 };
 
+/// Concrete libcurl capability kept separate from the injected HTTP seam.
+class CurlHttpTransport : public HttpTransport {
+ public:
+  virtual Result<HttpResponse> perform_timed(const HttpRequest& request,
+                                             std::optional<RestTransfer>& transfer) = 0;
+};
+
 std::shared_ptr<HttpTransport> make_curl_transport(std::chrono::milliseconds timeout);
 std::shared_ptr<HttpTransport> make_curl_transport(const CurlTransportOptions& options);
+std::shared_ptr<CurlHttpTransport> make_rest_curl_transport(const CurlTransportOptions& options);
 
 }  // namespace tickstream::detail

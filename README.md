@@ -16,7 +16,7 @@ C++20 low-latency client for Tickstream market data (CME futures and options).
   IEEE-754 rounding mode. Integer fields avoid a round trip through `double`.
   Storage is reused after warm-up; other layouts use simdjson On-Demand.
 - **WebSocket streaming client** (`StreamClient`) on Boost.Beast:
-  - Single `io_context{1}` I/O thread with optional Linux thread name & CPU pinning
+  - Single I/O thread with optional Linux thread name, CPU pinning and local busy polling
   - `shared_ptr<Connection>` keeps transport storage alive for async operations
   - TLS CA + hostname verification (`host_name_verification`), RFC 6066 IP SNI
     guard, and TLS 1.3 session resumption cache across reconnects
@@ -37,7 +37,8 @@ C++20 low-latency client for Tickstream market data (CME futures and options).
   - Strict non-2xx error handling, root JSON validation, `ErrorCategory::Config`
     validation (missing/CRLF API key, invalid `OptionRequest`), `Error::is_gated()`,
     64-bit integer preservation in `RowField`, exponential backoff retries with
-    capped `Retry-After` sleep on idempotent `GET` only (`POST` is never retried)
+    capped `Retry-After` sleep on idempotent `GET` only. The default transport
+    starts `POST` on a fresh connection; the SDK does not retry it.
 - **`SpscRing<T>`**: bounded lock-free single-producer/single-consumer ring with
   cache-line-separated producer/consumer indices, cached peer indices, `memcpy`
   raw aligned storage, batch push/pop, and overflow/underflow guards.
@@ -111,6 +112,84 @@ connections. Exit codes: 0 data received, 1 failure or unconfirmed, 2 usage or
 missing key, 3 confirmed but missing data. These examples are separate from
 the [bounded SI comparison](docs/l1/README.md).
 
+### Avoid repeated REST handshakes
+
+Keep one `RestClient` alive when possible. It already reuses connections.
+If short-lived jobs or hybrid sessions must construct their own clients,
+keep the **pool** alive instead:
+
+```cpp
+#include <memory>
+#include <tickstream/rest_client.hpp>
+
+auto make_quote_reader() {
+  tickstream::RestConfig cfg;  // default: key from TICKSTREAM_API_KEY
+  cfg.connection_pool = std::make_shared<tickstream::RestConnectionPool>();
+  return [cfg] { return tickstream::RestClient(cfg).get_quote("SI"); };
+}
+```
+
+Keep the reader returned by `make_quote_reader()` across jobs. Each call to
+the reader still requests a new snapshot. For hybrid sessions, set
+`config.rest = cfg` before constructing each `HybridClient`. No WebSocket
+subscription, gap state or quote is shared. A closed connection is not
+guaranteed reusable. No background requests are made by the pool.
+
+The first default client binds the pool to its resolved key, base URL, CA
+path, timeouts, response size limit, `tcp_keepalive`, `max_idle_age` and `protocol`.
+Other combinations use private transports. Custom transports are unaffected. Retire the pool
+and its clients on key or trust-store rotation. Rebuild clients against
+the new headers (`RestConfig`, `StreamHandlers` and `HybridConfig` changed size).
+Run `tools/verify.sh reuse` on Linux for the offline comparison, or see
+the [latency report](docs/l1/LATENCY.zh-CN.md).
+
+Leave `RestConfig::protocol` at `RestProtocol::Automatic` for normal use.
+For controlled tests, `Http11` requests HTTP/1.1, `Http2Tls` prefers HTTP/2
+over TLS with fallback, and `Http3Only` requires HTTPS and an HTTP/3-enabled
+libcurl 7.88+ (no fallback). Inspect `RestTransfer::http_version` for the
+actual response: 10, 11, 20, 30 or 0 when unknown. A new QUIC connection
+does not have separate TCP/TLS phases; both are reported as -1.
+
+### Warm the first quote with an existing contract lookup
+
+If startup already needs the futures mapping, call `feed.prepare()` **once**
+on the owner thread before `feed.start()`. It replaces a separate
+`get_symbols()`; don't do both. The synchronous lookup costs one authenticated
+GET with no SDK retry, outside `max_quotes`. Skip it for a one-off quote.
+Use the same `RestClient` for both calls in a REST-only application.
+
+```cpp
+// Inside the session owner, with <tickstream/hybrid_client.hpp> included.
+tickstream::HybridConfig config;
+config.symbol = "SI";
+config.stream.path = "/v1";
+config.rest.tcp_keepalive = true;  // OS probes, not an HTTP polling loop
+config.rest.max_idle_age = std::chrono::seconds{60};  // optional reuse limit
+std::size_t completed = 0, reused = 0, resumed = 0;
+config.rest.on_transfer = [&](const tickstream::RestTransfer& t) {
+  if (t.transport_ok && t.new_connections >= 0) {
+    ++completed;
+    if (t.new_connections == 0) ++reused;
+  }
+};
+config.on_connect_timing = [&](const tickstream::ConnectTiming& t) {
+  if (t.tls_session_reused) ++resumed;
+};
+tickstream::HybridClient feed(config);
+auto mapping = feed.prepare();
+if (!mapping || mapping->exchange != "COMEX") return 1;
+if (!feed.start()) return 1;
+// Run the application loop. Stop and join the feed when finished.
+feed.stop();  // Read these single-session counters only after joining.
+```
+
+The returned mapping identifies the contract at lookup time; the subscription
+still uses the root. A failed lookup blocks this session. The quote worker
+reuses the prepared client but waits for WS confirmation. Keep both callbacks
+short: REST telemetry runs on the calling thread, WS timing on the I/O thread.
+For standalone WS, set `StreamHandlers::on_connect_timing`. See
+[connection timing and validation](docs/l1/WARMUP.zh-CN.md).
+
 ### Hybrid L1: streaming trades with a sampled spread
 
 Build with both REST and streaming enabled. Use one
@@ -135,6 +214,21 @@ if (state.ready()) {
 // On shutdown:
 feed.stop();
 ```
+
+For a strategy that must not wait for the state lock, use this instead of
+the snapshot block above:
+
+```cpp
+if (auto state = feed.try_ready_snapshot()) {
+  // Consume state->trade and state->quote now. No network call on this thread.
+}
+// No value: skip this iteration. Do not spin or reuse an old snapshot.
+```
+
+This is a single try-lock, not a lock-free delivery queue. Use `snapshot()` for
+diagnostics and handlers for event-by-event processing. `tools/verify.sh edge`
+runs an offline four-reader stress test and installed-SDK WS scenarios. See
+[protocol results and the bounded SI probe](docs/l1/EDGE.zh-CN.md).
 
 `start()` is asynchronous. For every trade or quote, pass optional handlers
 as the second and third constructor arguments (see the [example](examples/hybrid_smoke.cpp)).
@@ -162,6 +256,55 @@ for scope, limits and Secret Service setup. For the optional desktop keyring, co
 [`config/hybrid.example.json`](config/hybrid.example.json) to `config/hybrid.json`
 only if missing, then choose a local profile name. Never put a key in either file.
 
+## Choosing a tick delivery path
+
+Keep **direct callbacks** for short, nonblocking work. Set
+`StreamConfig::busy_poll = true` before constructing the client only when
+you can spare a logical CPU per active connection. For hybrid sessions use
+`config.stream.busy_poll`. This checks local I/O readiness instead of sleeping;
+it changes neither subscription count nor REST polling. Backoff still sleeps.
+The default is off, with no additional CPU pinning. Rebuild consumers using
+`StreamConfig` or `HybridConfig` against matching headers.
+
+If strategy work would hold up reads, move it to one consumer thread.
+[TickQueue](include/tickstream/tick_queue.hpp) owns the tick fields so that
+the consumer never dereferences expired callback views. Wire these handlers
+into your normal subscription and recovery logic:
+
+```cpp
+#include <tickstream/stream_client.hpp>
+#include <tickstream/tick_queue.hpp>
+
+tickstream::TickQueue trades(4096);  // outlive both threads
+tickstream::StreamHandlers handlers;
+handlers.on_tick = [&](const tickstream::Tick& tick) {
+  if (!trades.try_push(tick)) return;  // gap already latched; never block or retry
+};
+handlers.on_warning = [&](const tickstream::Warning& w) {
+  if (w.code == "ticks_lagged") trades.mark_gap();
+};
+handlers.on_connection = [&](const tickstream::ConnectionEvent& e) {
+  if (e.phase == tickstream::ConnectionEvent::Phase::Disconnected) trades.mark_gap();
+};
+```
+
+On the **single consumer**, check `trades.gap_detected()` even when the queue
+is empty. If `trades.try_pop(row)` succeeds, recheck the gap and the age of
+`row.recv_ts_ns` before using the `QueuedTick`. Check feed and error events
+separately. A gap is a session-level signal, not a position in the queue.
+Stop using the affected stream, join both sides and reconcile before starting
+with a new queue. Draining the old queue does not clear the gap.
+
+The queue rejects a full ring or a symbol/exchange longer than 32/16 bytes
+without truncating or overwriting; see `dropped_full()` and
+`dropped_oversize()`. Numeric tick fields are copied unchanged. The row owns
+`symbol()` and `exch()` bytes, not raw JSON. No worker is started by the queue.
+See the [tested consumer](tools/dispatch/dispatch.cpp) and
+[WSS measurements](docs/l1/DISPATCH.zh-CN.md). On a shared machine, leave
+`io_cpu_core = -1` and the consumer unpinned. Two successive scheduling
+delays can add up on one tick. See the [same-tick breakdown and placement
+tests](docs/l1/TAIL.zh-CN.md) before choosing dedicated cores.
+
 ## Threading model and lifecycle
 
 - `StreamClient`: one I/O thread per client; handlers must not block. Configuration
@@ -183,7 +326,7 @@ only if missing, then choose a local profile name. Never put a key in either fil
 ## Layout
 
 - `include/tickstream/` — public headers (`types.hpp`, `error.hpp`, `version.hpp`,
-  `stream_client.hpp`, `rest_client.hpp`, `hybrid_client.hpp`, `tick_backfill.hpp`, `spsc_ring.hpp`,
+  `stream_client.hpp`, `rest_client.hpp`, `hybrid_client.hpp`, `tick_backfill.hpp`, `spsc_ring.hpp`, `tick_queue.hpp`,
   `detail/http_transport.hpp`)
 - `src/` — library implementation, internal `util.hpp`, `frame_parser`, and
   `stream_engine`

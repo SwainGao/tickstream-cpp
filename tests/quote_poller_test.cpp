@@ -60,7 +60,7 @@ TEST(QuotePoller, FixedCountAndIntervalAfterCompletedRequest) {
   transport->add_quote();
   transport->add_quote();
   std::vector<std::chrono::microseconds> latencies;
-  poll_quotes({}, quote_config(), "ES", 15ms, 2, transport,
+  QuotePoller(quote_config(), transport).run({}, "ES", 15ms, 2,
               [&](const Result<Quote>& result, std::chrono::microseconds latency) {
                 EXPECT_TRUE(result.ok());
                 if (result) {
@@ -83,7 +83,7 @@ TEST(QuotePoller, StrictParsingAndSinkCanStopUnboundedPoll) {
   auto transport = std::make_shared<QuoteTransport>();
   transport->replies.emplace_back(HttpResponse{200, {}, R"({"symbol":"ES","bid":4999})"});
   int observations = 0;
-  poll_quotes({}, quote_config(), "ES", 1ms, 0, transport,
+  QuotePoller(quote_config(), transport).run({}, "ES", 1ms, 0,
               [&](const Result<Quote>& result, std::chrono::microseconds) {
                 EXPECT_FALSE(result.ok());
                 EXPECT_EQ(result.error().category, ErrorCategory::Parse);
@@ -102,7 +102,7 @@ TEST(QuotePoller, GateCanBlockTheFirstRequestOrAnyLaterRequest) {
     transport->add_quote();
     int gates = 0;
     int observations = 0;
-    poll_quotes({}, quote_config(), "ES", 1ms, 2, transport,
+    QuotePoller(quote_config(), transport).run({}, "ES", 1ms, 2,
                 [&](const Result<Quote>&, std::chrono::microseconds) {
                   ++observations;
                   return true;
@@ -118,7 +118,7 @@ TEST(QuotePoller, GateCanBlockTheFirstRequestOrAnyLaterRequest) {
 TEST(QuotePoller, StopRequestedInGatePreventsTheRequest) {
   auto transport = std::make_shared<QuoteTransport>();
   std::stop_source source;
-  poll_quotes(source.get_token(), quote_config(), "ES", 1ms, 1, transport,
+  QuotePoller(quote_config(), transport).run(source.get_token(), "ES", 1ms, 1,
               [](const Result<Quote>&, std::chrono::microseconds) {
                 ADD_FAILURE() << "no quote result expected";
                 return false;
@@ -138,7 +138,7 @@ TEST(QuotePoller, TerminalHttpErrorsAreReportedOnce) {
     transport->add_error(status);
     transport->add_quote();
     int observations = 0;
-    poll_quotes({}, quote_config(), "ES", 1ms, 2, transport,
+    QuotePoller(quote_config(), transport).run({}, "ES", 1ms, 2,
                 [&](const Result<Quote>& result, std::chrono::microseconds) {
                   EXPECT_EQ(result.error().http_status, status);
                   ++observations;
@@ -160,7 +160,7 @@ TEST(QuotePoller, BacksOffAcrossErrorsWithoutInnerRetries) {
   auto config = quote_config();
   config.max_retries = 3;
   std::vector<ErrorCategory> categories;
-  poll_quotes({}, config, "ES", 5ms, 3, transport,
+  QuotePoller(config, transport).run({}, "ES", 5ms, 3,
               [&](const Result<Quote>& result, std::chrono::microseconds) {
                 if (!result) categories.push_back(result.error().category);
                 return true;
@@ -180,7 +180,7 @@ TEST(QuotePoller, RateLimitHonorsCappedRetryAfter) {
 
   auto config = quote_config();
   config.max_retry_after = 1s;
-  poll_quotes({}, config, "ES", 1ms, 2, transport,
+  QuotePoller(config, transport).run({}, "ES", 1ms, 2,
               [&](const Result<Quote>& result, std::chrono::microseconds) {
                 if (!result) {
                   EXPECT_EQ(result.error().http_status, 429);
@@ -204,7 +204,7 @@ TEST(QuotePoller, StopInterruptsLongBackoff) {
   std::promise<void> observed;
   auto observation = observed.get_future();
   std::jthread worker([&](std::stop_token stop) {
-    poll_quotes(stop, config, "ES", 1ms, 2, transport,
+    QuotePoller(config, transport).run(stop, "ES", 1ms, 2,
                 [&](const Result<Quote>& result, std::chrono::microseconds) {
                   if (!result) observed.set_value();
                   return true;

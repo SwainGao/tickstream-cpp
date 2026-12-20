@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +17,40 @@
 #include "tickstream/types.hpp"
 
 namespace tickstream {
+
+namespace detail {
+class RestClientImpl;
+}
+
+/// Optional, thread-safe connection pool for multiple default REST clients.
+/// Keeps idle connections alive between clients while the pool is retained.
+class RestConnectionPool {
+ public:
+  RestConnectionPool();
+  ~RestConnectionPool();
+  RestConnectionPool(const RestConnectionPool&) = delete;
+  RestConnectionPool& operator=(const RestConnectionPool&) = delete;
+
+ private:
+  friend class detail::RestClientImpl;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// One actual libcurl attempt. Durations are in microseconds; -1 means unknown.
+/// Phase timers use libcurl 7.61+; determining a direct TLS path requires 8.7+.
+struct RestTransfer {
+  std::uint64_t attempt = 0;   ///< 1-based, including retries of the same REST request.
+  long http_status = 0;       ///< HTTP response code, or 0 if absent (excludes proxy CONNECT).
+  bool transport_ok = false;  ///< True even for a complete HTTP error response.
+  long new_connections = -1;  ///< libcurl's new connection count; 0 does not by itself mean reuse.
+  std::int64_t dns_us = -1;    ///< Name lookup phase (may be a cached lookup).
+  std::int64_t tcp_us = -1;    ///< TCP phase after lookup; ends at the proxy if present.
+  std::int64_t tls_us = -1;    ///< TLS setup after TCP; unknown for ambiguous proxy paths.
+  std::int64_t ttfb_us = -1;   ///< Cumulative time to the first byte reported by libcurl.
+  std::int64_t total_us = -1;  ///< Cumulative libcurl transfer time, before callback and parsing.
+  long http_version = 0;      ///< Observed response protocol: 10/11/20/30 for HTTP/1.0/1.1/2/3; 0 unknown.
+};
 
 /// Configuration for RestClient.
 struct RestConfig {
@@ -40,11 +75,26 @@ struct RestConfig {
   /// a boolean truncated flag. Zero-count pages may omit ticks and truncated.
   /// Invalid data returns ErrorCategory::Parse. The default keeps permissive decoding.
   bool strict_l1_parsing = false;
+  /// Share idle libcurl connections with clients using the same resolved API
+  /// key, base URL, timeouts, CA path, response size limit, max_idle_age,
+  /// tcp_keepalive and protocol as the first default client attached to this
+  /// pool. Other configurations use their own connections; custom transports
+  /// ignore this field. Use a new pool on credential or trust-store rotation.
+  std::shared_ptr<RestConnectionPool> connection_pool;
+  /// Runs synchronously after each libcurl attempt, before any retry. Exceptions
+  /// do not affect the request. It may be called concurrently on a shared
+  /// RestClient. Injected transports do not emit events.
+  std::function<void(const RestTransfer&)> on_transfer;
+  /// How long a connection may have been idle when libcurl considers reusing
+  /// it. Zero leaves libcurl's default in place; positive values require
+  /// libcurl 7.65+. This setting does not close sockets in the background.
+  std::chrono::seconds max_idle_age{0};
+  /// Enable libcurl's socket-level TCP keepalive. Does not send HTTP requests.
+  bool tcp_keepalive = false;
+  /// Protocol policy for libcurl. An unavailable protocol fails before sending
+  /// a request. Injected transports ignore this setting.
+  RestProtocol protocol = RestProtocol::Automatic;
 };
-
-namespace detail {
-class RestClientImpl;
-}
 
 // ---------------------------------------------------------------------------
 // REST result types (owned values; raw_json() returns the response body)

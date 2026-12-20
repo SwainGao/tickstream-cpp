@@ -7,10 +7,12 @@
 #include <sys/socket.h>
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
@@ -22,9 +24,13 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
 
 #include "tickstream/stream_client.hpp"
 
@@ -371,6 +377,68 @@ TEST(StreamClientLifecycle, JoiningAfterCallbackStopDoesNotStopNextSession) {
   client.stop();
 }
 
+TEST(StreamClientLifecycle, BusyPollDrainsCallbackStopAndReconnectsAfterRestart) {
+  using namespace std::chrono_literals;
+  std::vector<std::string> requests;
+  ScriptedServer server(
+      [&](websocket::stream<tcp::socket>& ws, int index) {
+        beast::error_code ec;
+        if (index == 1) {
+          ws.close(websocket::close_code::normal, ec);  // Exercise the reconnect timer.
+          return;
+        }
+        const auto batch = "[" + kTick1 + "," + kTick1 + "]";
+        if (index == 2) send_text(ws, batch);
+        for (;;) {
+          beast::flat_buffer buf;
+          ws.read(buf, ec);
+          if (ec) return;
+          requests.push_back(beast::buffers_to_string(buf.data()));
+          if (index == 0) send_text(ws, batch);
+        }
+      },
+      3);
+
+  auto cfg = local_config(server.port());
+  EXPECT_FALSE(cfg.busy_poll);
+  cfg.busy_poll = true;
+  cfg.ping_interval = 0ms;
+  cfg.reconnect_min_backoff = 10ms;
+  std::promise<void> exited, delivered;
+  auto first_exit = exited.get_future();
+  auto second_batch = delivered.get_future();
+  int ticks = 0;
+  tickstream::StreamClient* self = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick&) {
+    if (++ticks == 1) {
+      self->stop();  // Suppress the rest of this batch.
+      exited.set_value_at_thread_exit();
+    } else if (ticks == 3) {
+      delivered.set_value();
+    }
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  self = &client;
+  client.start();
+  ASSERT_TRUE(client.subscribe(tickstream::Channel::Ticks, "ES").valid());
+  ASSERT_EQ(first_exit.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(client.stats().frames_received, 1u);
+  EXPECT_FALSE(client.subscribe(tickstream::Channel::Ticks, "NQ").valid());
+
+  client.start();  // Reap the old thread without an intervening owner stop.
+  ASSERT_EQ(second_batch.wait_for(5s), std::future_status::ready);
+  client.stop();
+  server.stop();
+  EXPECT_EQ(ticks, 3);
+  EXPECT_EQ(client.stats().frames_received, 2u);
+  EXPECT_EQ(client.stats().reconnects, 1u);
+  EXPECT_EQ(server.connections(), 3);
+  ASSERT_EQ(requests.size(), 1u);  // No stale subscription on restart or reconnect.
+  EXPECT_NE(requests[0].find(R"("op":"subscribe")"), std::string::npos);
+  EXPECT_NE(requests[0].find(R"("ES")"), std::string::npos);
+}
+
 TEST(StreamClientLifecycle, ReentrantStartDoesNotBlockConcurrentStop) {
   using namespace std::chrono_literals;
   std::promise<void> entered_callback;
@@ -586,7 +654,9 @@ TEST(StreamClientLifecycle, ThrottledUpgradeDoesNotImmediatelyRetry) {
   auto reason = disconnected.get_future();
   std::promise<void> retried;
   auto retry = retried.get_future();
+  std::vector<tickstream::ConnectTiming> timings;
   tickstream::StreamHandlers handlers;
+  handlers.on_connect_timing = [&](const tickstream::ConnectTiming& t) { timings.push_back(t); };
   handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
     if (ev.attempt > 1 && ev.phase == tickstream::ConnectionEvent::Phase::Connecting) {
       retried.set_value();
@@ -600,7 +670,265 @@ TEST(StreamClientLifecycle, ThrottledUpgradeDoesNotImmediatelyRetry) {
   EXPECT_EQ(reason.get(), "reconnecting_too_fast");
   EXPECT_EQ(retry.wait_for(100ms), std::future_status::timeout);
   client.stop();
+  using Status = tickstream::ConnectStageTiming::Status;
+  ASSERT_EQ(timings.size(), 1u);
+  EXPECT_EQ(timings[0].attempt, 1u);
+  EXPECT_FALSE(timings[0].reconnect);
+  EXPECT_EQ(timings[0].outcome, tickstream::ConnectTiming::Outcome::Failed);
+  EXPECT_EQ(timings[0].dns.status, Status::Succeeded);
+  EXPECT_EQ(timings[0].tcp.status, Status::Succeeded);
+  EXPECT_EQ(timings[0].tls.status, Status::NotApplicable);
+  EXPECT_EQ(timings[0].ws_upgrade.status, Status::Failed);
 }
+
+TEST(StreamClientLifecycle, ConnectTimingReportsInitialAndReconnectOnce) {
+  using namespace std::chrono_literals;
+  using Status = tickstream::ConnectStageTiming::Status;
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int i) {
+        if (i == 0) {
+          beast::error_code ec;
+          ws.close(websocket::close_code::normal, ec);
+        } else {
+          read_until_closed(ws);
+        }
+      },
+      2);
+  auto cfg = local_config(server.port());
+  cfg.reconnect_min_backoff = 1ms;
+  std::vector<tickstream::ConnectTiming> timings;
+  std::vector<std::uint32_t> connected_attempts;
+  std::promise<void> done;
+  auto complete = done.get_future();
+  tickstream::StreamClient* self = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    if (ev.phase == tickstream::ConnectionEvent::Phase::Connected) {
+      connected_attempts.push_back(ev.attempt);
+    }
+  };
+  handlers.on_connect_timing = [&](const tickstream::ConnectTiming& t) {
+    timings.push_back(t);
+    if (t.attempt == 1) throw std::runtime_error("timing observer");
+    self->stop();  // Can stop from the observer without joining its own I/O thread.
+    done.set_value();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  self = &client;
+  client.start();
+  ASSERT_EQ(complete.wait_for(5s), std::future_status::ready);
+  client.stop();
+  ASSERT_EQ(timings.size(), 2u);
+  ASSERT_EQ(connected_attempts.size(), 2u);
+  for (std::size_t i = 0; i < timings.size(); ++i) {
+    const auto& t = timings[i];
+    EXPECT_EQ(t.attempt, i + 1);
+    EXPECT_EQ(t.attempt, connected_attempts[i]);
+    EXPECT_EQ(t.reconnect, i == 1);
+    EXPECT_EQ(t.outcome, tickstream::ConnectTiming::Outcome::Connected);
+    EXPECT_EQ(t.dns.status, Status::Succeeded);
+    EXPECT_EQ(t.tcp.status, Status::Succeeded);
+    EXPECT_EQ(t.tls.status, Status::NotApplicable);
+    EXPECT_EQ(t.tls.elapsed, 0ns);
+    EXPECT_EQ(t.ws_upgrade.status, Status::Succeeded);
+    EXPECT_FALSE(t.tls_resumption_attempted);
+    EXPECT_FALSE(t.tls_session_reused);
+    EXPECT_GE(t.dns.elapsed, 0ns);
+    EXPECT_GE(t.tcp.elapsed, 0ns);
+    EXPECT_GE(t.ws_upgrade.elapsed, 0ns);
+    EXPECT_GE(t.total, t.dns.elapsed + t.tcp.elapsed + t.ws_upgrade.elapsed);
+  }
+  EXPECT_EQ(client.stats().handler_exceptions, 1u);
+  EXPECT_EQ(client.stats().reconnects, 1u);
+}
+
+TEST(StreamClientLifecycle, ConnectTimingReportsFailedTlsAndUnreachedUpgrade) {
+  using namespace std::chrono_literals;
+  using Status = tickstream::ConnectStageTiming::Status;
+  asio::io_context ioc;
+  tcp::acceptor acceptor(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  auto cfg = local_config(acceptor.local_endpoint().port());
+  cfg.tls = true;
+  cfg.auto_reconnect = false;
+  std::jthread server([&] {
+    beast::error_code ec;
+    tcp::socket sock(ioc);
+    acceptor.accept(sock, ec);
+    // Close the loopback socket without negotiating TLS.
+  });
+  std::vector<tickstream::ConnectTiming> timings;
+  std::promise<void> reported;
+  auto report = reported.get_future();
+  tickstream::StreamHandlers handlers;
+  handlers.on_connect_timing = [&](const tickstream::ConnectTiming& t) {
+    timings.push_back(t);
+    if (timings.size() == 1) reported.set_value();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  ASSERT_EQ(report.wait_for(5s), std::future_status::ready);
+  client.stop();
+  ASSERT_EQ(timings.size(), 1u);
+  const auto& t = timings.front();
+  EXPECT_EQ(t.outcome, tickstream::ConnectTiming::Outcome::Failed);
+  EXPECT_EQ(t.dns.status, Status::Succeeded);
+  EXPECT_EQ(t.tcp.status, Status::Succeeded);
+  EXPECT_EQ(t.tls.status, Status::Failed);
+  EXPECT_EQ(t.ws_upgrade.status, Status::NotReached);
+  EXPECT_EQ(t.ws_upgrade.elapsed, 0ns);
+  EXPECT_FALSE(t.tls_resumption_attempted);
+  EXPECT_FALSE(t.tls_session_reused);
+  EXPECT_GE(t.total, t.dns.elapsed + t.tcp.elapsed + t.tls.elapsed);
+}
+
+TEST(StreamClientLifecycle, ConnectTimingMarksDeadlineInActiveStage) {
+  using namespace std::chrono_literals;
+  using Status = tickstream::ConnectStageTiming::Status;
+  asio::io_context ioc;
+  // The listening socket allows TCP connect but never answers the WS upgrade.
+  tcp::acceptor listener(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  auto cfg = local_config(listener.local_endpoint().port());
+  cfg.connect_timeout = 600ms;
+  cfg.auto_reconnect = false;
+  std::vector<tickstream::ConnectTiming> timings;
+  std::promise<void> reported;
+  auto report = reported.get_future();
+  tickstream::StreamHandlers handlers;
+  handlers.on_connect_timing = [&](const tickstream::ConnectTiming& t) {
+    timings.push_back(t);
+    if (timings.size() == 1) reported.set_value();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  ASSERT_EQ(report.wait_for(5s), std::future_status::ready);
+  client.stop();
+  ASSERT_EQ(timings.size(), 1u);
+  const auto& t = timings.front();
+  EXPECT_EQ(t.outcome, tickstream::ConnectTiming::Outcome::TimedOut);
+  EXPECT_EQ(t.dns.status, Status::Succeeded);
+  EXPECT_EQ(t.tcp.status, Status::Succeeded);
+  EXPECT_EQ(t.tls.status, Status::NotApplicable);
+  EXPECT_EQ(t.ws_upgrade.status, Status::Failed);
+  EXPECT_GE(t.total, cfg.connect_timeout);
+  EXPECT_GE(t.total, t.dns.elapsed + t.tcp.elapsed + t.ws_upgrade.elapsed);
+}
+
+#if defined(__unix__) && defined(TLS1_3_VERSION) && !defined(OPENSSL_NO_TLS1_3) && \
+    !defined(OPENSSL_NO_EC)
+TEST(StreamClientLifecycle, ConnectTimingReportsActualTls13SessionReuse) {
+  using namespace std::chrono_literals;
+  using Status = tickstream::ConnectStageTiming::Status;
+  namespace ssl = asio::ssl;
+
+  // A fresh test-only key stays in memory. Only the public certificate is
+  // written to a temporary CA file, so this does not depend on system trust.
+  std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> keygen(
+      EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
+  ASSERT_NE(keygen, nullptr);
+  ASSERT_EQ(EVP_PKEY_keygen_init(keygen.get()), 1);
+  ASSERT_EQ(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(keygen.get(), NID_X9_62_prime256v1), 1);
+  EVP_PKEY* generated = nullptr;
+  ASSERT_EQ(EVP_PKEY_keygen(keygen.get(), &generated), 1);
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(generated, &EVP_PKEY_free);
+  std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
+  ASSERT_NE(cert, nullptr);
+  ASSERT_EQ(X509_set_version(cert.get(), 2), 1);
+  ASSERT_EQ(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1), 1);
+  ASSERT_NE(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60), nullptr);
+  ASSERT_NE(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600), nullptr);
+  ASSERT_EQ(X509_set_pubkey(cert.get(), key.get()), 1);
+  auto* subject = X509_get_subject_name(cert.get());
+  ASSERT_EQ(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                     reinterpret_cast<const unsigned char*>("loopback"), -1, -1, 0),
+            1);
+  ASSERT_EQ(X509_set_issuer_name(cert.get(), subject), 1);
+  std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
+      X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "IP:127.0.0.1"),
+      &X509_EXTENSION_free);
+  ASSERT_NE(san, nullptr);
+  ASSERT_EQ(X509_add_ext(cert.get(), san.get(), -1), 1);
+  ASSERT_GT(X509_sign(cert.get(), key.get(), EVP_sha256()), 0);
+
+  struct TempTrust {
+    std::filesystem::path dir;
+    std::filesystem::path file() const { return dir / "ca.pem"; }
+    ~TempTrust() {
+      std::error_code ec;
+      std::filesystem::remove(file(), ec);
+      std::filesystem::remove(dir, ec);
+    }
+  };
+  auto pattern = (std::filesystem::temp_directory_path() / "tickstream-test-tls-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+  const TempTrust trust{pattern};
+  {
+    std::unique_ptr<BIO, decltype(&BIO_free)> pem(BIO_new_file(trust.file().c_str(), "w"), &BIO_free);
+    ASSERT_NE(pem, nullptr);
+    ASSERT_EQ(PEM_write_bio_X509(pem.get(), cert.get()), 1);
+  }
+
+  ssl::context tls(ssl::context::tls_server);
+  ASSERT_EQ(SSL_CTX_set_min_proto_version(tls.native_handle(), TLS1_3_VERSION), 1);
+  ASSERT_EQ(SSL_CTX_set_max_proto_version(tls.native_handle(), TLS1_3_VERSION), 1);
+  ASSERT_EQ(SSL_CTX_use_certificate(tls.native_handle(), cert.get()), 1);
+  ASSERT_EQ(SSL_CTX_use_PrivateKey(tls.native_handle(), key.get()), 1);
+  asio::io_context ioc;
+  tcp::acceptor acceptor(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  acceptor.non_blocking(true);
+  auto cfg = local_config(acceptor.local_endpoint().port());
+  cfg.tls = true;
+  cfg.ca_file = trust.file().string();
+  cfg.reconnect_min_backoff = 1ms;
+  std::array<bool, 2> server_reuse{};
+  std::jthread server([&](std::stop_token stop) {
+    for (auto& reused : server_reuse) {
+      beast::error_code ec;
+      tcp::socket sock(ioc);
+      do {
+        if (stop.stop_requested()) return;
+        acceptor.accept(sock, ec);
+        if (ec == asio::error::would_block || ec == asio::error::try_again) {
+          std::this_thread::sleep_for(1ms);
+        } else if (ec) {
+          return;
+        }
+      } while (ec);
+      websocket::stream<ssl::stream<tcp::socket>> ws(std::move(sock), tls);
+      ws.next_layer().handshake(ssl::stream_base::server, ec);
+      if (ec) return;
+      reused = SSL_session_reused(ws.next_layer().native_handle()) != 0;
+      ws.accept(ec);
+      if (ec) return;
+      ws.close(websocket::close_code::normal, ec);
+    }
+  });
+  std::vector<tickstream::ConnectTiming> timings;
+  std::promise<void> reported;
+  auto report = reported.get_future();
+  tickstream::StreamHandlers handlers;
+  handlers.on_connect_timing = [&](const tickstream::ConnectTiming& t) {
+    timings.push_back(t);
+    if (timings.size() == 2) reported.set_value();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  ASSERT_EQ(report.wait_for(5s), std::future_status::ready);
+  client.stop();
+  server.request_stop();
+  server.join();
+  ASSERT_EQ(timings.size(), 2u);
+  for (std::size_t i = 0; i < timings.size(); ++i) {
+    const auto& t = timings[i];
+    EXPECT_EQ(t.attempt, i + 1);
+    EXPECT_EQ(t.outcome, tickstream::ConnectTiming::Outcome::Connected);
+    EXPECT_EQ(t.tls.status, Status::Succeeded);
+    EXPECT_EQ(t.ws_upgrade.status, Status::Succeeded);
+    EXPECT_EQ(t.tls_resumption_attempted, i == 1);
+    EXPECT_EQ(t.tls_session_reused, i == 1);
+    EXPECT_EQ(t.tls_session_reused, server_reuse[i]);
+  }
+}
+#endif
 
 TEST(StreamClientLifecycle, BinaryFrameIgnoredAndUpdatesLiveness) {
   ScriptedServer server(
@@ -679,7 +1007,9 @@ TEST(StreamClientLifecycle, MaxPendingWritesOverflowCleanReconnect) {
   SUCCEED();
 }
 
-TEST(StreamClientLifecycle, LivenessTimeoutDisconnectsOnce) {
+namespace {
+
+void check_liveness_timeout(bool busy_poll) {
   ScriptedServer server(
       [](websocket::stream<tcp::socket>& ws, int) {
         send_text(ws, kWelcome);
@@ -693,6 +1023,7 @@ TEST(StreamClientLifecycle, LivenessTimeoutDisconnectsOnce) {
   std::string last_reason;
 
   tickstream::StreamConfig cfg = local_config(server.port());
+  cfg.busy_poll = busy_poll;
   cfg.auto_reconnect = false;
   cfg.liveness_timeout = std::chrono::milliseconds(150);
   tickstream::StreamHandlers handlers;
@@ -715,6 +1046,16 @@ TEST(StreamClientLifecycle, LivenessTimeoutDisconnectsOnce) {
   EXPECT_EQ(disconnects, 1);
   EXPECT_EQ(last_reason, "liveness_timeout");
   EXPECT_EQ(client.stats().liveness_timeouts, 1u);
+}
+
+}  // namespace
+
+TEST(StreamClientLifecycle, LivenessTimeoutDisconnectsOnce) {
+  check_liveness_timeout(false);
+}
+
+TEST(StreamClientLifecycle, BusyPollLivenessTimeoutDisconnectsOnce) {
+  check_liveness_timeout(true);
 }
 
 TEST(StreamClientLifecycle, ExtraHeadersAndUserAgentOnWire) {

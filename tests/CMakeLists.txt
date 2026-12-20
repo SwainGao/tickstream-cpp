@@ -43,7 +43,8 @@ if(TS_BUILD_STREAM)
   ts_enable_warnings(tickstream_integration_tests)
 
   add_executable(tickstream_lifecycle_tests stream_client_lifecycle_test.cpp)
-  target_link_libraries(tickstream_lifecycle_tests PRIVATE tickstream Boost::headers GTest::gtest_main)
+  target_link_libraries(tickstream_lifecycle_tests PRIVATE tickstream Boost::headers
+    OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
   ts_enable_warnings(tickstream_lifecycle_tests)
 
   add_executable(tickstream_multi_connection_tests multi_connection_test.cpp)

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Add optional local WebSocket busy polling and a bounded, owned `TickQueue`
+  for single-producer/single-consumer handoff. Existing callbacks and blocking
+  waits remain the default. Rebuild users of `StreamConfig` and `HybridConfig`.
+  Compare the two choices independently with `tools/verify.sh dispatch`.
+
+- Add `HybridClient::try_ready_snapshot()` for a single non-waiting read,
+  and offline strategy and WebSocket latency checks (`tools/verify.sh edge`).
+- Add opt-in REST protocol selection and the observed HTTP response version.
+  Pool reuse now also requires matching protocol policies. Automatic negotiation
+  remains the default; HTTP/3 requires a capable libcurl.
+
+- Add opt-in `HybridClient::prepare()` for a one-shot root lookup before
+  subscription. The first quote uses the same REST client. Existing
+  `start()` calls do not perform any extra GET.
+- Add per-attempt REST and WS timings, WS TLS resumption reporting, and
+  optional REST TCP keepalive and idle-age limits. Rebuild users of
+  `RestConfig`, `StreamHandlers` and `HybridConfig` with matching headers.
+
+- Allow short-lived REST and hybrid clients to opt into a shared
+  `RestConnectionPool`. Rebuild consumers of `RestConfig` and `HybridConfig`.
+  Reduce request construction overhead and start POST on a fresh connection
+  to avoid replay after a reused connection drops before the response.
+- Decode the common ordered tick prefix without dispatching each key.
+  Other layouts continue through the existing parser.
+
 - Add an opt-in HybridClient for a single futures root. It combines streaming
   trades with independently aged REST bid/ask prices, 1s receive volumes and
   explicit data-gap handling. Rebuild consumers of the new HybridConfig.
