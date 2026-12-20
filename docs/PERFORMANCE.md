@@ -1,6 +1,21 @@
 # Performance notes
 
-## 2026-12-20 · same-harness comparison against e7b5cd1
+## WebSocket delivery to a strategy
+
+Run `tools/verify.sh dispatch --smoke` for the installed-SDK loopback control,
+or omit `--smoke` to compare blocking vs. busy I/O and direct vs. SPSC
+delivery. [WSS results and CPU costs](l1/DISPATCH.zh-CN.md) measure through
+strategy entry, not just frame parse time. The [tail study](l1/TAIL.zh-CN.md)
+separates host scheduling from parsing on the slowest individual tick.
+`tools/verify.sh tails` takes explicit CPU choices and an output file.
+`tools/verify.sh pair` checks the cross-host probe using offline fixtures only.
+
+## REST reuse and ordered tick decoding
+
+See the [comparison against 289efc9](l1/LATENCY.zh-CN.md) for the next
+iteration. Run `tools/verify.sh reuse` for the offline REST experiment.
+
+## 2026-12-20 · same-harness comparison of 289efc9 against e7b5cd1
 
 Five alternating rounds, medians. The units here are **CPU time per operation**
 for parsing and SPSC, **elapsed time per sample** for callback latency, and
@@ -53,7 +68,7 @@ beyond its initial estimate and is released with the engine on shutdown.
 ### Reproduce the comparison
 
 The [five round measurements](performance-2026-12-20.csv) compare production
-sources at `e7b5cd1` with this tree, using **the same current benchmark
+sources at `e7b5cd1` with `289efc9`, using **the same 289efc9 benchmark
 sources** in both builds. Both used C++20 Release,
 `-O3 -DNDEBUG`, simdjson 5.4.1, Google Benchmark 1.9.5. CPU frequency scaling
 was enabled. Run after other builds finish; these are not real-time guarantees.
@@ -61,14 +76,16 @@ was enabled. Run after other builds finish; these are not real-time guarantees.
 ```bash
 base=$(mktemp -d)
 git archive e7b5cd1 | tar -x -C "$base"
-cp benchmarks/* "$base/benchmarks/"
+then=$(mktemp -d)
+git archive 289efc9 | tar -x -C "$then"
+cp "$then"/benchmarks/* "$base/benchmarks/"
 cmake -S "$base" -B "$base/out" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S "$then" -B "$then/out" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$base/out" -j4
-cmake --build build -j4
+cmake --build "$then/out" -j4
 for i in 1 2 3 4 5; do
-  pair=("$base/out" build)
-  if (( i % 2 == 0 )); then pair=(build "$base/out"); fi
+  pair=("$base/out" "$then/out")
+  if (( i % 2 == 0 )); then pair=("$then/out" "$base/out"); fi
   for d in "${pair[@]}"; do
     taskset -c 4 "$d/benchmarks/tickstream_bench"
     taskset -c 4 "$d/benchmarks/tickstream_latency_bench"
@@ -76,7 +93,7 @@ for i in 1 2 3 4 5; do
   done
 done
 "$base/out/benchmarks/tickstream_allocations_bench"
-build/benchmarks/tickstream_allocations_bench
+"$then/out/benchmarks/tickstream_allocations_bench"
 ```
 
 Substitute available CPUs on another host. Report the median of the five CPU

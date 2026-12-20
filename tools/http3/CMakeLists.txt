@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+project(http3_consumer LANGUAGES CXX)
+find_package(tickstream 0.1 CONFIG REQUIRED)
+add_executable(ts_h3_loopback loopback.cpp)
+target_link_libraries(ts_h3_loopback PRIVATE tickstream::tickstream)

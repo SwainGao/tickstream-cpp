@@ -10,6 +10,7 @@
 #include "frames.hpp"
 #if TS_HAS_STREAM
 #include "stream_engine.hpp"
+#include "tickstream/tick_queue.hpp"
 #endif
 #if TS_HAS_REST
 #include "tickstream/rest_client.hpp"
@@ -70,6 +71,26 @@ bool stream_probe() {
   return delivered == 10001 && warm.calls == 0;
 }
 
+#if TS_HAS_STREAM
+bool queue_probe() {
+  tickstream::TickQueue queue(4096);
+  tickstream::Tick tick{};
+  tick.symbol = "SI";
+  tick.exch = "COMEX";
+  tickstream::QueuedTick row;
+  allocations = {};
+  for (int i = 0; i < 100000; ++i) {
+    tick.size = i + 1;
+    if (!queue.try_push(tick) || !queue.try_pop(row) || row.size != tick.size ||
+        row.symbol() != tick.symbol || row.exch() != tick.exch) return false;
+  }
+  const auto hot = allocations;
+  std::printf("tick_queue: %zu B slots; 100000 push/pop pairs %zu ordinary new calls / %zu B\n",
+              queue.capacity() * sizeof(row), hot.calls, hot.bytes);
+  return !queue.gap_detected() && hot.calls == 0;
+}
+#endif
+
 #if TS_HAS_REST
 using namespace tickstream;
 struct Replay final : detail::HttpTransport {
@@ -116,6 +137,7 @@ bool rest_probe(bool strict) {
 int main() {
   if (!stream_probe()) return 1;
 #if TS_HAS_STREAM
+  if (!queue_probe()) return 1;
   tickstream::StreamConfig config;
   config.api_key = "sk_test_key";
   allocations = {};

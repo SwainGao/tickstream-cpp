@@ -1,6 +1,8 @@
-// Offline end-to-end REST decode, including the owned body returned by the transport.
+// Offline REST request construction and end-to-end decode.
+#include <array>
 #include <benchmark/benchmark.h>
 #include "tickstream/rest_client.hpp"
+#include "tickstream/version.hpp"
 
 namespace {
 using namespace tickstream;
@@ -68,6 +70,51 @@ void strict_quote(benchmark::State& state) {
     benchmark::DoNotOptimize(q->bid);
   }
 }
+
+// Real request construction out to the transport seam. The raw endpoint
+// avoids JSON decode; the untimed probe checks the request and response.
+struct RequestSink final : detail::HttpTransport {
+  bool probe = true;
+  bool request_matches = false;
+
+  Result<detail::HttpResponse> perform(const detail::HttpRequest& req) override {
+    if (probe) {
+      const std::vector<std::pair<std::string, std::string>> expected{
+          {"Authorization", "Bearer offline-request-build-key-123456"},
+          {"Accept", "application/json"},
+          {"User-Agent", std::string("tickstream-cpp/") + version()}};
+      request_matches = req.method == "GET" && req.body.empty() && req.headers == expected &&
+                        req.url == "https://bench.invalid/v1/history/ticks?symbol=SI%2FCME"
+                                   "&start=1797606000&end=1797606005&limit=100";
+    }
+    auto* request = &req;
+    benchmark::DoNotOptimize(request);
+    return detail::HttpResponse{200, {}, "{}"};
+  }
+};
+
+void rest_request_build(benchmark::State& state) {
+  auto transport = std::make_shared<RequestSink>();
+  RestConfig cfg;
+  cfg.api_key = "offline-request-build-key-123456";
+  cfg.base_url = "https://bench.invalid/v1/";
+  RestClient client(cfg, transport);
+  using Param = std::pair<std::string_view, std::string_view>;
+  constexpr std::array params{Param{"symbol", "SI/CME"}, Param{"start", "1797606000"},
+                              Param{"end", "1797606005"}, Param{"limit", "100"}};
+  const auto probe = client.get_raw("/history/ticks", params);
+  if (!probe || probe->meta.status != 200 || probe->body != "{}" || !transport->request_matches) {
+    state.SkipWithError("unexpected authenticated history request or raw response");
+    return;
+  }
+  transport->probe = false;
+  for (auto _ : state) {
+    auto result = client.get_raw("/history/ticks", params);
+    benchmark::DoNotOptimize(result);
+  }
+}
+
+BENCHMARK(rest_request_build);
 BENCHMARK(strict_quote)->Arg(0)->Arg(24);
 BENCHMARK_CAPTURE(history, compatible, false)->Arg(100)->Arg(50000);
 BENCHMARK_CAPTURE(history, strict, true)->Arg(100)->Arg(50000);

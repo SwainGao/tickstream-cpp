@@ -4,9 +4,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
+#include <future>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -111,28 +114,35 @@ class HybridRecovery : public ::testing::Test {
   }
 
   bool request_quote(tcp::socket& peer) {
-    if (!accept(http_listener_, peer)) return false;
+    return accept(http_listener_, peer) && read_quote(peer);
+  }
+
+  bool read_rest(tcp::socket& peer, const char* target) {
     beast::flat_buffer buffer;
     http::request<http::string_body> request;
     if (!run([&](auto done) { http::async_read(peer, buffer, request, done); },
              [&](auto& ec) { peer.close(ec); })) return false;
     EXPECT_EQ(request.method(), http::verb::get);
-    EXPECT_EQ(request.target(), "/v1/quote?symbol=SI");
+    EXPECT_EQ(request.target(), target);
     EXPECT_EQ(request[http::field::authorization], "Bearer loopback");
     return true;
   }
 
-  bool reply(tcp::socket& peer, http::status code, std::string body) {
+  bool read_quote(tcp::socket& peer) { return read_rest(peer, "/v1/quote?symbol=SI"); }
+
+  bool reply(tcp::socket& peer, http::status code, std::string body, bool keep_alive = false) {
     http::response<http::string_body> result{code, 11};
     result.set(http::field::content_type, "application/json");
-    result.keep_alive(false);
+    result.keep_alive(keep_alive);
     if (code == http::status::too_many_requests) result.set(http::field::retry_after, "30");
     result.body() = std::move(body);
     result.prepare_payload();
     const bool sent = run([&](auto done) { http::async_write(peer, result, done); },
                           [&](auto& ec) { peer.close(ec); });
-    beast::error_code ignored;
-    peer.close(ignored);
+    if (!keep_alive) {
+      beast::error_code ignored;
+      peer.close(ignored);
+    }
     return sent;
   }
 
@@ -246,6 +256,226 @@ TEST_F(HybridRecovery, WaitsForReconfirmationAfterDiscardingLateQuote) {
 
 TEST_F(HybridRecovery, DiscardsLateQuoteEvenAfterReconfirmation) {
   verify_recovery(true);
+}
+
+TEST_F(HybridRecovery, PrepareUsesMappingSocketButWaitsForSubscriptionBeforeQuoting) {
+  config_.max_quotes = 1;
+  std::vector<RestTransfer> requests;
+  std::vector<ConnectTiming> upgrades;
+  config_.rest.on_transfer = [&](const RestTransfer& t) { requests.push_back(t); };
+  config_.on_connect_timing = [&](const ConnectTiming& t) { upgrades.push_back(t); };
+  HybridClient client(config_);
+  tcp::socket peer(io_);
+  auto result = std::async(std::launch::async, [&] { return client.prepare(); });
+  ASSERT_TRUE(accept(http_listener_, peer));
+  ASSERT_TRUE(read_rest(peer, "/v1/symbols"));
+  ASSERT_TRUE(reply(peer, http::status::ok,
+      R"({"futures":[{"symbol":"SI","exchange":"COMEX","contract":"SIH7"}]})", true));
+  const auto mapped = result.get();
+  ASSERT_TRUE(mapped.ok());
+  EXPECT_EQ(mapped->contract, "SIH7");
+  EXPECT_FALSE(client.prepare().ok());  // No second request.
+  EXPECT_FALSE(client.snapshot().ready());
+  EXPECT_EQ(client.snapshot().quote_attempts, 0u);
+  Ws ws(io_);
+  ASSERT_TRUE(client.start());
+  ASSERT_TRUE(upgrade(ws));
+  ASSERT_TRUE(frame(ws, kEmptyWelcome));
+  ASSERT_TRUE(eventually([&] { return client.snapshot().connected; }));
+  EXPECT_FALSE(eventually([&] { return client.snapshot().quote_attempts > 0; }, 3 * kInterval));
+  EXPECT_FALSE(client.prepare().ok());
+  ASSERT_TRUE(frame(ws, kTicksAck));
+  ASSERT_TRUE(read_quote(peer));  // Same accepted TCP socket.
+  ASSERT_TRUE(reply(peer, http::status::ok, quote(32)));
+  ASSERT_TRUE(eventually([&] { return client.snapshot().polling_done; }));
+  EXPECT_EQ(client.snapshot().quote_successes, 1u);
+  EXPECT_FALSE(client.snapshot().ready());
+  client.stop();
+  ASSERT_EQ(requests.size(), 2u);
+  EXPECT_EQ(requests[0].new_connections, 1);
+  EXPECT_EQ(requests[1].new_connections, 0);
+  ASSERT_EQ(upgrades.size(), 1u);
+  EXPECT_EQ(upgrades[0].outcome, ConnectTiming::Outcome::Connected);
+}
+
+TEST_F(HybridRecovery, PrepareDoesNotRetryOrStartFeedAfterFailure) {
+  config_.rest.max_retries = 2;
+  config_.rest.timeout = 1s;
+  for (auto [status, body] : {
+           std::pair{http::status::forbidden, "{}"},
+           std::pair{http::status::too_many_requests, "{}"},
+           std::pair{http::status::service_unavailable, "{}"},
+           std::pair{http::status::ok, R"({"futures":[{"symbol":"ES","contract":"ESH7"}]})"},
+           std::pair{http::status::ok, R"({"futures":[{"symbol":"SI","contract":""}]})"},
+           std::pair{http::status::ok, R"({"futures":[{"symbol":"SI","contract":"SIH7"},{"symbol":"SI","contract":"SIK7"}]})"}}) {
+    HybridClient client(config_);
+    tcp::socket peer(io_);
+    auto result = std::async(std::launch::async, [&] { return client.prepare(); });
+    ASSERT_TRUE(accept(http_listener_, peer));
+    ASSERT_TRUE(read_rest(peer, "/v1/symbols"));
+    ASSERT_TRUE(reply(peer, status, body));
+    const auto mapping = result.get();
+    ASSERT_FALSE(mapping.ok());
+    EXPECT_EQ(mapping.error().http_status, static_cast<int>(status));
+    if (status == http::status::too_many_requests) {
+      EXPECT_EQ(mapping.error().retry_after_seconds, 30);
+    }
+    EXPECT_FALSE(client.start());
+    EXPECT_EQ(client.snapshot().quote_attempts, 0u);
+  }
+}
+
+TEST_F(HybridRecovery, FailedUpgradeStillReportsTimingWhenRetriesAreDisabled) {
+  config_.stream.auto_reconnect = false;
+  std::vector<ConnectTiming> attempts;
+  config_.on_connect_timing = [&](const ConnectTiming& t) { attempts.push_back(t); };
+  HybridClient client(config_);
+  ASSERT_TRUE(client.start());
+  tcp::socket peer(io_);
+  ASSERT_TRUE(accept(ws_listener_, peer));
+  peer.close();
+  ASSERT_TRUE(eventually([&] { return client.snapshot().failure == HybridFailure::Stream; }));
+  client.stop();
+  ASSERT_EQ(attempts.size(), 1u);
+  EXPECT_EQ(attempts[0].outcome, ConnectTiming::Outcome::Failed);
+  EXPECT_EQ(client.snapshot().quote_attempts, 0u);
+}
+
+TEST_F(HybridRecovery, TransferObserverCanRequestStopWithoutSelfJoinOrPublishing) {
+  HybridClient* owner = nullptr;
+  config_.rest.on_transfer = [&](const RestTransfer&) { owner->stop(); };
+  HybridClient client(config_);
+  owner = &client;
+  Ws ws(io_);
+  tcp::socket peer(io_);
+  ASSERT_TRUE(client.start());
+  ASSERT_TRUE(upgrade(ws));
+  ASSERT_TRUE(frame(ws, kWelcome));
+  ASSERT_TRUE(request_quote(peer));
+  ASSERT_TRUE(reply(peer, http::status::ok, quote(32)));
+  ASSERT_TRUE(eventually([&] { return client.snapshot().polling_done; }));
+  client.stop();
+  EXPECT_EQ(client.snapshot().quote_successes, 0u);
+  EXPECT_EQ(client.snapshot().failure, HybridFailure::None);
+}
+
+TEST_F(HybridRecovery, StrategyReadsLiveStateWhileRestReplyIsWithheld) {
+  config_.max_age = 2s;
+  config_.max_quotes = 2;
+  HybridClient client(config_);
+  Ws ws(io_);
+  tcp::socket first(io_), withheld(io_);
+  EXPECT_FALSE(client.try_ready_snapshot());
+  ASSERT_TRUE(client.start());
+  ASSERT_TRUE(upgrade(ws));
+  ASSERT_TRUE(frame(ws, kWelcome));
+  ASSERT_TRUE(frame(ws, tick(32.5)));
+  ASSERT_TRUE(request_quote(first));
+  ASSERT_TRUE(reply(first, http::status::ok, quote(32)));
+  ASSERT_TRUE(request_quote(withheld));
+
+  // The second GET has reached the peer and cannot finish until we reply.
+  std::optional<MarketState> initial;
+  ASSERT_TRUE(eventually([&] {
+    initial = client.try_ready_snapshot();
+    return initial.has_value();
+  }, 250ms));
+  EXPECT_EQ(initial->quote_attempts, 2u);
+  EXPECT_EQ(initial->quote_successes, 1u);
+  EXPECT_DOUBLE_EQ(initial->trade.price, 32.5);
+
+  ASSERT_TRUE(frame(ws, tick(33)));
+  ASSERT_TRUE(eventually([&] {
+    const auto state = client.try_ready_snapshot();
+    return state && state->tick_count == 2u && state->trade.price == 33 &&
+           state->quote_successes == 1u && state->quote.bid == 32;
+  }, 250ms));
+  EXPECT_DOUBLE_EQ(initial->trade.price, 32.5);  // The copy is independent of later ticks.
+
+  ASSERT_TRUE(eventually([&] { return !client.snapshot().quote_fresh; }));
+  ASSERT_TRUE(frame(ws, tick(34)));
+  ASSERT_TRUE(eventually([&] {
+    const auto state = client.snapshot();
+    return state.tick_count == 3 && state.trade_fresh;
+  }));
+  EXPECT_FALSE(client.try_ready_snapshot());
+
+  ASSERT_TRUE(reply(withheld, http::status::ok, quote(34)));
+  ASSERT_TRUE(eventually([&] {
+    const auto state = client.try_ready_snapshot();
+    return state && state->quote.bid == 34;
+  }));
+  ws.next_layer().close();
+  ASSERT_TRUE(eventually([&] { return !client.snapshot().connected; }));
+  EXPECT_FALSE(client.try_ready_snapshot());
+
+  client.stop();
+  ASSERT_TRUE(client.snapshot().stopped);
+  EXPECT_FALSE(client.try_ready_snapshot());
+}
+
+TEST_F(HybridRecovery, NewHybridReusesRestSocketButNotSessionState) {
+  config_.rest.connection_pool = std::make_shared<RestConnectionPool>();
+  config_.max_quotes = 1;  // Finish REST polling without closing the pooled socket.
+  tcp::socket http_peer(io_);
+  {
+    HybridClient old(config_);
+    Ws first(io_);
+    Ws reconnected(io_);
+    ASSERT_TRUE(old.start());
+    ASSERT_TRUE(upgrade(first));
+    ASSERT_TRUE(frame(first, kEmptyWelcome));
+    first.next_layer().close();
+    ASSERT_TRUE(upgrade(reconnected));
+    ASSERT_TRUE(frame(reconnected, kWelcome));
+    ASSERT_TRUE(frame(reconnected, tick(32.5)));
+    ASSERT_TRUE(request_quote(http_peer));
+    ASSERT_TRUE(reply(http_peer, http::status::ok, quote(32), true));
+    ASSERT_TRUE(eventually([&] {
+      const auto state = old.snapshot();
+      return state.polling_done && state.tick_count == 1 && state.quote_successes == 1;
+    }));
+    const auto before_stop = old.snapshot();
+    EXPECT_TRUE(before_stop.gap_detected);
+    EXPECT_EQ(before_stop.quote_attempts, 1u);
+    EXPECT_DOUBLE_EQ(before_stop.quote.bid, 32);
+    old.stop();
+    EXPECT_TRUE(old.snapshot().stopped);
+  }
+
+  HybridClient fresh(config_);
+  Ws ws(io_);
+  ASSERT_TRUE(fresh.start());
+  ASSERT_TRUE(upgrade(ws));
+  ASSERT_TRUE(frame(ws, kEmptyWelcome));
+  ASSERT_TRUE(eventually([&] { return fresh.snapshot().connected; }));
+  ASSERT_FALSE(eventually([&] { return fresh.snapshot().quote_attempts != 0; }, 5 * kInterval));
+  const auto unconfirmed = fresh.snapshot();
+  EXPECT_FALSE(unconfirmed.subscribed);
+  EXPECT_FALSE(unconfirmed.gap_detected);
+  EXPECT_FALSE(unconfirmed.ready());
+  EXPECT_EQ(unconfirmed.tick_count, 0u);
+  EXPECT_EQ(unconfirmed.volume.trades, 0u);
+  EXPECT_EQ(unconfirmed.trade.ts_us, 0);
+  EXPECT_EQ(unconfirmed.quote.quote_ts, 0);
+  EXPECT_EQ(unconfirmed.quote_successes, 0u);
+  EXPECT_EQ(unconfirmed.last_http, 0);
+
+  ASSERT_TRUE(frame(ws, kTicksAck));
+  // Observe the new request on the original accepted socket, not the listener.
+  ASSERT_TRUE(read_quote(http_peer));
+  EXPECT_EQ(fresh.snapshot().quote_attempts, 1u);
+  ASSERT_TRUE(frame(ws, tick(33)));
+  ASSERT_TRUE(reply(http_peer, http::status::ok, quote(33)));
+  ASSERT_TRUE(eventually([&] { return fresh.snapshot().ready(); }));
+  const auto ready = fresh.snapshot();
+  EXPECT_EQ(ready.tick_count, 1u);
+  EXPECT_EQ(ready.volume.trades, 1u);
+  EXPECT_DOUBLE_EQ(ready.trade.price, 33);
+  EXPECT_DOUBLE_EQ(ready.quote.bid, 33);
+  EXPECT_EQ(ready.quote_successes, 1u);
+  EXPECT_EQ(ready.quote_changes, 0u);
+  fresh.stop();
 }
 
 TEST_F(HybridRecovery, LateUnauthorizedResponseStillTerminatesSession) {

@@ -2,11 +2,15 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <thread>
 
 #include "tickstream/spsc_ring.hpp"
+#include "tickstream/tick_queue.hpp"
 
 namespace {
 
@@ -248,4 +252,185 @@ TEST(SpscRing, SmallRingStressNoUnderflow) {
   }
   producer.join();
   EXPECT_EQ(expected, kItems);
+}
+
+TEST(TickQueue, CopiesOwnedFieldsAtFullPrecision) {
+  tickstream::TickQueue queue(2);
+  const auto price = std::bit_cast<double>(std::uint64_t{0x400921fb54442d18});
+  {
+    std::string symbol = "SI-WITH-A-BACKING-ALLOCATION";
+    std::string exchange{"CO\0MEX", 6};
+    tickstream::Tick tick{.symbol = symbol,
+                          .price = price,
+                          .size = std::int64_t{9'007'199'254'740'993},
+                          .side = tickstream::Side::Sell,
+                          .exch = exchange,
+                          .ts = std::int64_t{1'779'150'601},
+                          .tsu = std::int64_t{1'779'150'601'123'457},
+                          .recv_ts_ns = std::int64_t{9'007'199'254'740'995},
+                          .raw = "not part of the handoff"};
+    ASSERT_TRUE(queue.try_push(tick));
+    symbol.front() = 'X';
+    exchange[3] = 'Y';
+  }
+
+  tickstream::QueuedTick row{};
+  ASSERT_TRUE(queue.try_pop(row));
+  EXPECT_EQ(row.symbol(), "SI-WITH-A-BACKING-ALLOCATION");
+  EXPECT_EQ(row.exch(), (std::string_view{"CO\0MEX", 6}));
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(row.price), std::bit_cast<std::uint64_t>(price));
+  EXPECT_EQ(row.size, 9'007'199'254'740'993);
+  EXPECT_EQ(row.side, tickstream::Side::Sell);
+  EXPECT_EQ(row.ts, 1'779'150'601);
+  EXPECT_EQ(row.tsu, 1'779'150'601'123'457);
+  EXPECT_EQ(row.recv_ts_ns, 9'007'199'254'740'995);
+  const auto copied = row;
+
+  // Reuse the physical slot and then overwrite the original output row.
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(queue.try_push(tickstream::Tick{}));
+    ASSERT_TRUE(queue.try_pop(row));
+    EXPECT_TRUE(row.symbol().empty());
+    EXPECT_TRUE(row.exch().empty());
+  }
+  EXPECT_EQ(copied.symbol(), "SI-WITH-A-BACKING-ALLOCATION");
+  EXPECT_EQ(copied.exch(), (std::string_view{"CO\0MEX", 6}));
+  EXPECT_FALSE(queue.gap_detected());
+}
+
+TEST(TickQueue, ExactStringLimitsAndPerTickOversizeCount) {
+  tickstream::TickQueue queue(2);
+  const std::string symbol(tickstream::QueuedTick::kSymbolCapacity + 1, 'S');
+  const std::string exchange(tickstream::QueuedTick::kExchangeCapacity + 1, 'E');
+  const std::string_view valid_symbol(symbol.data(), symbol.size() - 1);
+  const std::string_view valid_exchange(exchange.data(), exchange.size() - 1);
+
+  tickstream::Tick tick{.symbol = valid_symbol, .exch = valid_exchange, .raw = {}};
+  ASSERT_TRUE(queue.try_push(tick));
+  tick.symbol = symbol;
+  EXPECT_FALSE(queue.try_push(tick));
+  tick.symbol = valid_symbol;
+  tick.exch = exchange;
+  EXPECT_FALSE(queue.try_push(tick));
+  ASSERT_TRUE(queue.try_push(tickstream::Tick{}));
+  // Oversize takes precedence over full and two overlong fields count once.
+  tick.symbol = symbol;
+  EXPECT_FALSE(queue.try_push(tick));
+  EXPECT_EQ(queue.dropped_oversize(), 3u);
+  EXPECT_EQ(queue.dropped_full(), 0u);
+  EXPECT_TRUE(queue.gap_detected());
+
+  tickstream::QueuedTick row{};
+  ASSERT_TRUE(queue.try_pop(row));
+  EXPECT_EQ(row.symbol(), valid_symbol);
+  EXPECT_EQ(row.exch(), valid_exchange);
+  ASSERT_TRUE(queue.try_pop(row));
+  EXPECT_TRUE(row.symbol().empty());
+  EXPECT_TRUE(row.exch().empty());
+  EXPECT_FALSE(queue.try_pop(row));
+  EXPECT_TRUE(queue.gap_detected());
+}
+
+TEST(TickQueue, FullDoesNotOverwriteAndDrainingDoesNotClearGap) {
+  tickstream::TickQueue queue(3);
+  EXPECT_EQ(queue.capacity(), 4u);
+  EXPECT_FALSE(queue.gap_detected());
+  tickstream::QueuedTick row{};
+  ASSERT_FALSE(queue.try_pop(row));
+  EXPECT_FALSE(queue.gap_detected());
+  const auto push = [&](std::int64_t size) {
+    tickstream::Tick tick{};
+    tick.size = size;
+    return queue.try_push(tick);
+  };
+  for (std::int64_t i = 1; i <= 4; ++i) {
+    ASSERT_TRUE(push(i));
+  }
+  EXPECT_FALSE(push(99));
+  EXPECT_FALSE(push(100));
+  EXPECT_TRUE(queue.gap_detected());
+  EXPECT_EQ(queue.dropped_full(), 2u);
+  EXPECT_EQ(queue.dropped_oversize(), 0u);
+
+  ASSERT_TRUE(queue.try_pop(row));
+  EXPECT_EQ(row.size, 1);
+  ASSERT_TRUE(push(5));
+  for (std::int64_t i = 2; i <= 5; ++i) {
+    ASSERT_TRUE(queue.try_pop(row));
+    EXPECT_EQ(row.size, i);
+  }
+  EXPECT_FALSE(queue.try_pop(row));
+  EXPECT_EQ(row.size, 5);
+  EXPECT_TRUE(queue.gap_detected());
+  EXPECT_EQ(queue.dropped_full(), 2u);
+}
+
+TEST(TickQueue, UpstreamGapDoesNotCountAsLocalDrop) {
+  tickstream::TickQueue queue(1);
+  EXPECT_EQ(queue.capacity(), 2u);
+  queue.mark_gap();
+  queue.mark_gap();
+  EXPECT_TRUE(queue.gap_detected());
+  EXPECT_EQ(queue.dropped_full(), 0u);
+  EXPECT_EQ(queue.dropped_oversize(), 0u);
+  ASSERT_TRUE(queue.try_push(tickstream::Tick{}));
+  tickstream::QueuedTick row{};
+  ASSERT_TRUE(queue.try_pop(row));
+  EXPECT_TRUE(queue.gap_detected());
+
+  tickstream::TickQueue new_queue(2);
+  EXPECT_FALSE(new_queue.gap_detected());
+}
+
+TEST(TickQueue, CrossThreadPreservesOrderAndPublishesDrops) {
+  constexpr std::int64_t kItems = 20000;
+  tickstream::TickQueue queue(8);
+  std::atomic<bool> done{false};
+  std::uint64_t rejected = 0;
+  std::thread producer([&] {
+    // This known rejection occurs before the first successful publication.
+    const std::string oversized(tickstream::QueuedTick::kSymbolCapacity + 1, 'S');
+    tickstream::Tick tick{.symbol = oversized, .exch = "X", .raw = {}};
+    EXPECT_FALSE(queue.try_push(tick));
+    for (std::int64_t seq = 0; seq < kItems;) {
+      char symbol[] = {'S', static_cast<char>('A' + seq % 26)};
+      tick.symbol = std::string_view(symbol, sizeof(symbol));
+      tick.size = seq;
+      if (queue.try_push(tick)) {
+        ++seq;
+      } else {
+        // Retry only to test many slot reuses. A live callback drops and reports false.
+        ++rejected;
+        std::this_thread::yield();
+      }
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  tickstream::QueuedTick row{};
+  std::int64_t expected = 0;
+  while (expected < kItems) {
+    if (!queue.try_pop(row)) {
+      if (!done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+        continue;
+      }
+      if (!queue.try_pop(row)) break;
+    }
+    if (expected == 0) {
+      EXPECT_TRUE(queue.gap_detected());
+      EXPECT_EQ(queue.dropped_oversize(), 1u);
+    }
+    const char symbol[] = {'S', static_cast<char>('A' + expected % 26)};
+    EXPECT_EQ(row.symbol(), std::string_view(symbol, sizeof(symbol)));
+    EXPECT_EQ(row.exch(), "X");
+    EXPECT_EQ(row.size, expected);
+    ++expected;
+  }
+  producer.join();
+  EXPECT_EQ(expected, kItems);
+  EXPECT_FALSE(queue.try_pop(row));
+  EXPECT_TRUE(queue.gap_detected());
+  EXPECT_EQ(queue.dropped_full(), rejected);
+  EXPECT_EQ(queue.dropped_oversize(), 1u);
 }

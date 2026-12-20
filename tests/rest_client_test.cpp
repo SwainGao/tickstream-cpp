@@ -135,6 +135,24 @@ TEST_F(RestClientTest, GetMetricsNeedsNoAuth) {
   }
 }
 
+TEST_F(RestClientTest, PoolDoesNotReplaceInjectedTransport) {
+  reply(200, "injected response");
+  RestConfig cfg;
+  cfg.api_key = "fake-only";
+  cfg.base_url = "https://example.invalid/v1/";
+  cfg.connection_pool = std::make_shared<RestConnectionPool>();
+  int observed = 0;
+  cfg.on_transfer = [&](const RestTransfer&) { ++observed; };
+  RestClient client(cfg, transport_);
+  auto response = client.get_raw("/data");
+  ASSERT_TRUE(response.ok());
+  EXPECT_EQ(response->body, "injected response");
+  ASSERT_EQ(transport_->requests.size(), 1u);
+  EXPECT_EQ(transport_->requests[0].url, "https://example.invalid/v1/data");
+  EXPECT_TRUE(has_header(transport_->requests[0], "Authorization", "Bearer fake-only"));
+  EXPECT_EQ(observed, 0);
+}
+
 TEST_F(RestClientTest, GetQuote) {
   reply_fixture("quote.json");
   auto client = make_client();

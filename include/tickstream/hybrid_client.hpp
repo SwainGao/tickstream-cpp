@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "tickstream/rest_client.hpp"
@@ -24,9 +25,11 @@ struct HybridConfig {
   bool stop_on_quote_error = false;               // otherwise back off on transient errors
   /// Maximum wait for subscription confirmation after a WS upgrade; zero disables.
   std::chrono::milliseconds subscription_timeout{10000};
+  /// Optional WebSocket connection diagnostics, delivered on the WS thread.
+  std::function<void(const ConnectTiming&)> on_connect_timing;
 };
 
-enum class HybridFailure { None, Config, Stream, Quote, Handler, SubscriptionTimeout };
+enum class HybridFailure { None, Config, Stream, Quote, Handler, SubscriptionTimeout, Preparation };
 
 /// An owned snapshot, not an atomic exchange event. No order sizes are inferred.
 /// ts_us is exchange UTC microseconds; quote_ts and price_ts are Unix seconds.
@@ -79,12 +82,22 @@ class HybridClient {
   ~HybridClient();
   HybridClient(const HybridClient&) = delete;
   HybridClient& operator=(const HybridClient&) = delete;
+  /// Optional, synchronous owner-thread operation before start(). Uses one
+  /// authenticated GET /symbols (no SDK retry), returns the unique futures
+  /// mapping and keeps that REST client for quotes. No WS or quote is sent.
+  /// A failed lookup prevents start(); use a new session after resolving it.
+  /// A mapping is neither a subscription nor proof of quote freshness.
+  [[nodiscard]] Result<SymbolInfo> prepare();
   /// Starts asynchronously. False on configuration error or a repeated start.
   bool start();
   /// A handler may request shutdown here; call again outside to join both threads.
   /// An in-flight REST call can take up to rest.timeout.
   void stop();
   [[nodiscard]] MarketState snapshot() const;
+  /// Try the state lock once and return an owned, ready snapshot as of this
+  /// read. Busy, stale or unready state returns nullopt; this never waits
+  /// for REST or for the state lock.
+  [[nodiscard]] std::optional<MarketState> try_ready_snapshot() const;
 
  private:
   std::unique_ptr<detail::HybridImpl> impl_;

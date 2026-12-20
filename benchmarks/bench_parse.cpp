@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "frame_parser.hpp"
 #include "frames.hpp"
@@ -11,6 +12,7 @@
 namespace {
 
 using tickstream::detail::FrameParser;
+using tickstream::detail::FrameKind;
 using tickstream::detail::ParsedFrame;
 
 using namespace bench_frames;
@@ -37,6 +39,56 @@ void bench_frame(benchmark::State& state, const std::string& json) {
 }
 
 void BM_Tick(benchmark::State& state) { bench_frame(state, kTick); }
+void BM_TickMixed(benchmark::State& state) {
+  // Include common wire order, reordered fields, an extension, whitespace,
+  // and different widths. Each iteration decodes one standalone frame.
+  const std::array<std::string_view, 8> json{
+      kTick,
+      R"({"type":"tick","symbol":"NQ","price":27801.5,"size":17,"side":"sell","exch":"CME","ts":1794809497,"tsu":1794809497496241})",
+      R"({"type":"tick","symbol":"SI","price":81.145,"size":5,"side":"buy","exch":"CME","ts":1794809497,"tsu":1794809497496241})",
+      R"({"type":"tick","symbol":"SI","size":3,"side":"buy","exch":"CME","price":81.145,"ts":1794809497,"tsu":1794809497496241})",
+      R"({"type":"tick","symbol":"SI","exch":"CME","tsu":1794809497496241,"ts":1794809497,"size":2,"price":81.15,"side":"sell"})",
+      R"({"type":"tick","symbol":"NQ","price":27801.5,"size":17,"side":"sell","exch":"CME","ts":1794809497,"tsu":1794809497496241,"x":true})",
+      R"({ "type":"tick", "symbol":"SI", "price":81.145, "size":1, "side":"buy", "ts":1794809497, "tsu":1794809497496241 })",
+      R"({"type":"tick","symbol":"QMN26","price":0.000101,"size":1234,"side":"sell","exch":"NYMEX","ts":1794809497,"tsu":1794809497496241})",
+  };
+  constexpr std::array<std::int64_t, 8> expected_sizes{3, 17, 5, 3, 2, 17, 1, 1234};
+  std::array<simdjson::padded_string, json.size()> buffers;
+  FrameParser parser;
+  std::string err;
+  for (std::size_t i = 0; i < buffers.size(); ++i) {
+    auto& buf = buffers[i];
+    buf = simdjson::padded_string(json[i]);
+    unsigned calls = 0;
+    bool valid = false;
+    if (!parser.parse_message(buf.data(), buf.size(), buf.size() + simdjson::SIMDJSON_PADDING,
+                              [&](const ParsedFrame& f) {
+                                ++calls;
+                                valid = f.kind == FrameKind::Tick && f.tick.size == expected_sizes[i];
+                              }, err) ||
+        calls != 1 || !valid) {
+      state.SkipWithError(err.empty() ? "invalid mixed Tick frame" : err.c_str());
+      return;
+    }
+  }
+
+  std::size_t index = 0;
+  std::int64_t ticks = 0;
+  for (auto _ : state) {
+    auto& buf = buffers[index];
+    index = (index + 1) % buffers.size();
+    if (!parser.parse_message(buf.data(), buf.size(), buf.size() + simdjson::SIMDJSON_PADDING,
+                              [&](const ParsedFrame& f) {
+                                ticks += f.kind == FrameKind::Tick;
+                              }, err)) {
+      state.SkipWithError(err.c_str());
+      return;
+    }
+    benchmark::DoNotOptimize(ticks);
+  }
+  if (ticks != state.iterations()) state.SkipWithError("wrong mixed Tick callback count");
+}
+
 void BM_Bbo(benchmark::State& state) { bench_frame(state, kBbo); }
 void BM_L3(benchmark::State& state) { bench_frame(state, kL3); }
 void BM_Book400(benchmark::State& state) {
@@ -84,6 +136,7 @@ void BM_SpscBatch(benchmark::State& state) {
 }  // namespace
 
 BENCHMARK(BM_Tick)->Iterations(1000000);
+BENCHMARK(BM_TickMixed)->Iterations(1000000);
 BENCHMARK(BM_Bbo)->Iterations(1000000);
 BENCHMARK(BM_L3)->Iterations(1000000);
 BENCHMARK(BM_Book400)->Iterations(200000);

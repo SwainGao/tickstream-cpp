@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.24)
+project(dispatch_consumer LANGUAGES CXX)
+find_package(tickstream 0.1 CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+add_executable(ts_dispatch dispatch.cpp)
+target_compile_features(ts_dispatch PRIVATE cxx_std_20)
+target_link_libraries(ts_dispatch PRIVATE tickstream::tickstream Threads::Threads
+  Boost::headers OpenSSL::SSL OpenSSL::Crypto)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(ts_dispatch PRIVATE -Wall -Wextra -Wpedantic)
+endif()

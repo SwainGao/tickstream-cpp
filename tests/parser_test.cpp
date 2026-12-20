@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <simdjson.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -779,6 +780,104 @@ TEST(Parser, FastPathTickBboL3Parity) {
   EXPECT_EQ(a.side, b.side);
   EXPECT_EQ(a.ts, b.ts);
   EXPECT_EQ(a.tsu, b.tsu);
+}
+
+TEST(Parser, OrderedTickKeepsExactValuesAndBorrowedBytes) {
+  struct Case {
+    const char* price;
+    const char* size;
+    const char* ts;
+    const char* tsu;
+    std::int64_t expected_size;
+    std::int64_t expected_ts;
+    std::int64_t expected_tsu;
+  };
+  constexpr Case cases[] = {
+      {"5283.14", "3", "1749556800", "1749556800412000", 3, 1749556800, 1749556800412000},
+      {"0.00000001", "0", "9", "12", 0, 9, 12},
+      {"-0.00", "-10", "-100", "0", -10, -100, 0},
+      {"12.34567890123456", "9007199254740993.0", "-9223372036854775808",
+       "9223372036854775807", 9007199254740993LL, INT64_MIN, INT64_MAX},
+      {"2.5e-8", "10e-1", "1749556800.0", "17495568004120000e-1", 1, 1749556800,
+       1749556800412000},
+  };
+  FrameParser parser;
+  std::string err;
+  for (const auto& c : cases) {
+    for (std::string symbol : {"ES", "LONGER-SYMBOL.123"}) {
+      const std::string json = R"({"type":"tick","symbol":")" + symbol +
+                               R"(","price":)" + c.price + R"(,"size":)" + c.size +
+                               R"(,"side":"sell","exch":"X","ts":)" + c.ts +
+                               R"(,"tsu":)" + c.tsu + "} \n";
+      std::string buffer = json;
+      buffer.append(simdjson::SIMDJSON_PADDING, '9');
+      SCOPED_TRACE(json);
+      int calls = 0;
+      ASSERT_TRUE(parser.parse_message(buffer.data(), json.size(), buffer.size(), [&](auto& f) {
+        ++calls;
+        ASSERT_EQ(f.kind, FrameKind::Tick);
+        EXPECT_EQ(f.tick.symbol, symbol);
+        EXPECT_EQ(f.tick.symbol.data(), buffer.data() + 25);
+        EXPECT_EQ(f.tick.side, Side::Sell);
+        EXPECT_EQ(f.tick.exch, "X");
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(f.tick.price),
+                  std::bit_cast<std::uint64_t>(std::strtod(c.price, nullptr)));
+        EXPECT_EQ(f.tick.size, c.expected_size);
+        EXPECT_EQ(f.tick.ts, c.expected_ts);
+        EXPECT_EQ(f.tick.tsu, c.expected_tsu);
+        EXPECT_EQ(f.tick.raw_json(), json);
+        EXPECT_EQ(f.tick.raw_json().data(), buffer.data());
+      }, err)) << err;
+      EXPECT_EQ(calls, 1);
+    }
+  }
+}
+
+TEST(Parser, OrderedTickRejectsMalformedLookalikesBeforeDispatch) {
+  FrameParser parser;
+  std::string err;
+  for (std::string_view suffix : {
+           R"(2.,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
+           R"(2,"size":03,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
+           R"(2,"size":3,"side":"bad\q","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
+           R"(2,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":9223372036854775808})",
+           R"(2,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000)",
+       }) {
+    std::string json = R"({"type":"tick","symbol":"ES","price":)";
+    json += suffix;
+    simdjson::padded_string buf(json);
+    EXPECT_FALSE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf),
+                                      [](auto&) { ADD_FAILURE() << "invalid frame dispatched"; }, err))
+        << json;
+  }
+}
+
+TEST(Parser, TickLayoutCanChangeAfterAnOrderedPrefix) {
+  FrameParser parser;
+  std::string err;
+  for (std::string_view json : {
+           R"({"type":"tick","symbol":"SI","price":81.145,"size":7,"side":"sell","tsu":1794809497496241,"ts":1794809497})",
+           R"({"type":"tick","symbol":"SI","price":81.145,"size":7,"side":"buy","side":"sell","ts":1794809497,"tsu":1794809497496241})",
+           R"({"type":"tick","symbol":"SI","price": 81.145,"size":7,"side":"sell","ts":1794809497,"tsu":1794809497496241})",
+           R"({"type":"tick","symbol":"SI","price":81.145,"size":7,"side":"sell","exch":null,"ts":1794809497,"tsu":1794809497496241,"extension":true})",
+       }) {
+    simdjson::padded_string buf(json);
+    SCOPED_TRACE(json);
+    int calls = 0;
+    ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+      ++calls;
+      ASSERT_EQ(f.kind, FrameKind::Tick);
+      EXPECT_EQ(f.tick.symbol, "SI");
+      EXPECT_EQ(f.tick.price, std::strtod("81.145", nullptr));
+      EXPECT_EQ(f.tick.size, 7);
+      EXPECT_EQ(f.tick.side, Side::Sell);
+      EXPECT_TRUE(f.tick.exch.empty());
+      EXPECT_EQ(f.tick.ts, 1794809497);
+      EXPECT_EQ(f.tick.tsu, 1794809497496241);
+      EXPECT_EQ(f.tick.raw_json(), json);
+    }, err)) << err;
+    EXPECT_EQ(calls, 1);
+  }
 }
 
 TEST(Parser, EarlyStopBatchReturnsTrue) {
