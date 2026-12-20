@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- Add an opt-in HybridClient for a single futures root. It combines streaming
+  trades with independently aged REST bid/ask prices, 1s receive volumes and
+  explicit data-gap handling. Rebuild consumers of the new HybridConfig.
+- Discard pre-gap responses across reconnects without ignoring account refusals.
+  Bound subscription waits, recover after future timestamps, and allow either
+  hybrid callback to request shutdown without joining its own thread.
+- Decode strict quotes in one pass. Reject ambiguous duplicate fields, conflicting
+  tick windows and ambiguous clamp metadata in strict L1 mode.
+- Add concurrent hybrid loopback stress tests, bounded timing summaries and an
+  optional desktop Secret Service reference for the SI smoke tool.
+
+- Add opt-in strict L1 quote and trade decoding, plus bounded recent-tick
+  backfill with ordered overlap checks. Rebuild users of RestConfig and Quote.
+- Respect connection-limit and reconnect cooldowns. Make L2 opt-in in
+  ts_smoke and distinguish missing data from a failed subscription.
+
+- Match compact keys directly and scan order-book levels with SSE2 where
+  available. Retain less scratch memory and avoid rounding integer-valued
+  decimal quantities through binary64.
+- Fix callback restart/stop races, end batch dispatch on synchronous disconnect
+  and cap reconnect delays before arithmetic can overflow.
+- Add `RestClient::get_live_option_chain` without rerouting existing calls.
+  Handle missing arrays, reject invalid live rows and avoid narrowing wraps.
+  Reset pooled curl handles before dropping request storage.
+- Batch SPSC copies in at most two spans. Validate per-connection delivery in
+  loopback measurements and add steady-state allocation measurements.
+
 ## 0.1.1
 
 ### Fixed

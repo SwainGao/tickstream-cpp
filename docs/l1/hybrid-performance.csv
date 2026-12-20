@@ -1,0 +1,13 @@
+benchmark,unit,candidate,r1,r2,r3,r4,r5,median
+strict_quote/0,CPU ns/request,before,785.285,814.967,777.665,875.285,815.87,814.967
+strict_quote/0,CPU ns/request,after,629.638,610.107,604.401,607.401,731.038,610.107
+strict_quote/24,CPU ns/request,before,1669.662,1741.363,1666.158,1735.268,1746.55,1735.268
+strict_quote/24,CPU ns/request,after,1285.674,1183.721,1291.342,1177.494,1345.461,1285.674
+history/compatible/100,CPU ns/row,before,113.795,116.655,125.575,122.914,119.673,119.673
+history/compatible/100,CPU ns/row,after,123.536,115.537,123.618,117.058,120.663,120.663
+history/compatible/50000,CPU ns/row,before,116.126,119.674,125.347,124.889,133.988,124.889
+history/compatible/50000,CPU ns/row,after,124.62,120.752,129.148,119.248,125.139,124.62
+history/strict/100,CPU ns/row,before,99.418,120.381,104.01,98.95,103.715,103.715
+history/strict/100,CPU ns/row,after,100.864,91.716,89.051,89.294,100.259,91.716
+history/strict/50000,CPU ns/row,before,104.053,109.085,117.088,114.941,107.958,109.085
+history/strict/50000,CPU ns/row,after,99.691,102.713,91.48,93.432,105.578,99.691

@@ -312,6 +312,79 @@ TEST(StreamEngine, BackoffGrowsCapsAndResets) {
   EXPECT_EQ(h.reconnect_delays[4], milliseconds(1000));
 }
 
+TEST(StreamEngine, BackoffCannotWrapNegative) {
+  StreamConfig cfg;
+  cfg.reconnect_min_backoff = milliseconds::max() / 2 + milliseconds(1);
+  cfg.reconnect_max_backoff = milliseconds::max();
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_open_failed("first");
+  h.engine->on_connect_due();
+  h.engine->on_open_failed("second");
+  ASSERT_EQ(h.reconnect_delays.size(), 2u);
+  EXPECT_GT(h.reconnect_delays[0], milliseconds::zero());
+  EXPECT_GE(h.reconnect_delays[1], h.reconnect_delays[0]);
+  EXPECT_LE(h.reconnect_delays[1], std::chrono::duration_cast<milliseconds>(Clock::duration::max()));
+}
+
+TEST(StreamEngine, ConnectionLimitBackoffSurvivesRejectedUpgrades) {
+  StreamConfig cfg;
+  cfg.reconnect_min_backoff = std::chrono::seconds(45);
+  cfg.reconnect_max_backoff = std::chrono::seconds(100);
+  Harness h(cfg);
+  h.engine->start();
+  for (int i = 0; i < 3; ++i) {
+    h.engine->on_opened();
+    h.engine->on_closed(4029, "");
+    h.engine->on_connect_due();
+  }
+  EXPECT_EQ(h.reconnect_delays, (std::vector<milliseconds>{milliseconds(45000),
+                                                         milliseconds(90000),
+                                                         milliseconds(100000)}));
+  h.engine->on_opened();
+  h.engine->on_closed(1000, "closed normally");
+  EXPECT_EQ(h.reconnect_delays.back(), milliseconds(45000));
+}
+
+TEST(StreamEngine, ConnectionLimitCoolingIsNotShortenedByJitter) {
+  StreamConfig cfg;
+  cfg.reconnect_min_backoff = milliseconds(1);
+  cfg.reconnect_max_backoff = milliseconds(2);
+  cfg.reconnect_jitter = 1.0;
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_opened();
+  h.engine->on_closed(4029, "");
+  EXPECT_EQ(h.reconnect_delays, (std::vector<milliseconds>{milliseconds(45000)}));
+}
+
+TEST(StreamEngine, ReconnectThrottleFrameSurvivesGenericCloseAndBeatsJitter) {
+  StreamConfig cfg;
+  cfg.reconnect_min_backoff = milliseconds(1);
+  cfg.reconnect_max_backoff = milliseconds(2);
+  cfg.reconnect_jitter = 1.0;
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_opened();
+  h.engine->on_text(
+      R"({"type":"error","error":{"code":"reconnecting_too_fast","message":"wait a minute"}})");
+  EXPECT_EQ(h.frames, (std::vector<std::string>{"error:reconnecting_too_fast"}));
+  EXPECT_TRUE(h.reconnect_delays.empty());
+  h.engine->on_closed(4029, "too_many_connections");
+  EXPECT_EQ(h.reconnect_delays, (std::vector<milliseconds>{milliseconds(60000)}));
+  h.engine->on_connect_due();
+  h.engine->on_opened();
+  h.engine->on_closed(1000, "closed normally");
+  EXPECT_EQ(h.reconnect_delays.back(), milliseconds(1));
+}
+
+TEST(StreamEngine, ReconnectThrottleOnOpenFailureWaitsOneMinute) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_open_failed("reconnecting_too_fast");
+  EXPECT_EQ(h.reconnect_delays, (std::vector<milliseconds>{milliseconds(60000)}));
+}
+
 TEST(StreamEngine, AutoReconnectDisabledStops) {
   StreamConfig cfg;
   cfg.auto_reconnect = false;
@@ -530,6 +603,29 @@ TEST(StreamEngine, StopInsideConnectedCallbackDoesNotArmTimers) {
   e->on_opened();
   EXPECT_TRUE(h.ping_delays.empty());
   EXPECT_TRUE(h.liveness_delays.empty());
+}
+
+TEST(StreamEngine, DisconnectDuringAutoPongStopsDispatchOfOldBatch) {
+  StreamConfig cfg;
+  cfg.api_key = "sk_test_key";
+  std::unique_ptr<StreamEngine> engine;
+  int delivered_frames = 0;
+  int disconnects = 0;
+  EngineHooks hooks;
+  // The transport disconnects synchronously when its control write queue is full.
+  hooks.send = [&](std::string_view) { engine->on_closed(0, "write_queue_overflow"); };
+  hooks.on_connection = [&](const ConnectionEvent& ev) {
+    if (ev.phase == ConnectionEvent::Phase::Disconnected) ++disconnects;
+  };
+  hooks.on_frame = [&](ParsedFrame&) { ++delivered_frames; };
+  engine = std::make_unique<StreamEngine>(std::move(cfg), std::move(hooks));
+  engine->start();
+  engine->on_opened();
+  engine->on_text(R"([{"type":"ping","id":3},{"type":"future_frame"},false])");
+  EXPECT_EQ(disconnects, 1);
+  EXPECT_EQ(delivered_frames, 0);
+  EXPECT_EQ(engine->stats().frames_received, 1u);
+  EXPECT_EQ(engine->stats().parse_errors, 0u);
 }
 
 TEST(StreamEngine, ServerPingEchoesId) {

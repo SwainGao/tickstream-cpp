@@ -55,55 +55,62 @@ class LoopbackHttpServer {
   }
 
   std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+  int accepted_connections() const { return accepted_connections_.load(); }
 
  private:
   void serve_loop() {
     while (!stop_) {
       int fd = ::accept(listen_fd_, nullptr, nullptr);
       if (fd < 0) return;
-      std::string req;
-      char buf[4096];
-      while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        req.append(buf, static_cast<std::size_t>(n));
-        if (req.find("\r\n\r\n") != std::string::npos) {
-          // Check Content-Length for POST body completion.
-          auto pos = req.find("Content-Length:");
-          if (pos == std::string::npos) pos = req.find("content-length:");
-          if (pos == std::string::npos) break;
-          const std::size_t hdr_end = req.find("\r\n\r\n") + 4;
-          const long cl = std::strtol(req.c_str() + pos + 15, nullptr, 10);
-          if (static_cast<long>(req.size() - hdr_end) >= cl) break;
-        }
-      }
-      const std::string resp = handler_(req);
-      if (!resp.empty()) {
-        std::size_t sent = 0;
-        while (sent < resp.size()) {
-          const ssize_t m = ::send(fd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
-          if (m <= 0) break;
-          sent += static_cast<std::size_t>(m);
-        }
+      ++accepted_connections_;
+      while (!stop_ && serve_request(fd)) {
       }
       ::shutdown(fd, SHUT_RDWR);
       ::close(fd);
     }
   }
 
+  bool serve_request(int fd) {
+    std::string req;
+    char buf[4096];
+    while (true) {
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) return false;
+      req.append(buf, static_cast<std::size_t>(n));
+      const auto hdr_end = req.find("\r\n\r\n");
+      if (hdr_end != std::string::npos) {
+        // Check Content-Length for POST body completion.
+        auto pos = req.find("Content-Length:");
+        if (pos == std::string::npos) pos = req.find("content-length:");
+        if (pos == std::string::npos) break;
+        const long cl = std::strtol(req.c_str() + pos + 15, nullptr, 10);
+        if (static_cast<long>(req.size() - hdr_end - 4) >= cl) break;
+      }
+    }
+    const std::string resp = handler_(req);
+    std::size_t sent = 0;
+    while (sent < resp.size()) {
+      const ssize_t n = ::send(fd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
+      if (n <= 0) return false;
+      sent += static_cast<std::size_t>(n);
+    }
+    return resp.find("\r\nConnection: keep-alive\r\n") != std::string::npos;
+  }
+
   int listen_fd_ = -1;
   std::uint16_t port_ = 0;
   Handler handler_;
   std::atomic<bool> stop_{false};
+  std::atomic<int> accepted_connections_{0};
   std::thread thread_;
 };
 
 std::string http_json(int status, const char* reason, const std::string& body,
-                      const std::string& extra_headers = "") {
+                      const std::string& extra_headers = "", bool keep_alive = false) {
   return "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n" +
          "Content-Type: application/json\r\n" + extra_headers +
          "Content-Length: " + std::to_string(body.size()) + "\r\n" +
-         "Connection: close\r\n\r\n" + body;
+         (keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n") + body;
 }
 
 }  // namespace
@@ -142,6 +149,35 @@ TEST(CurlTransport, GetAndPostAndHeaders) {
   auto pe = client.post_raw("/exec/order", "");
   ASSERT_TRUE(pe.ok()) << pe.error().message;
   EXPECT_EQ(pe.value().body, "");
+}
+
+TEST(CurlTransport, PooledConnectionDoesNotCarryRequestState) {
+  LoopbackHttpServer server([](const std::string& req) {
+    if (req.starts_with("POST /v1/write ")) {
+      EXPECT_NE(req.find("Authorization: Bearer sk_test_key\r\n"), std::string::npos);
+      EXPECT_TRUE(req.ends_with(R"({"quantity":1})"));
+      return http_json(200, "OK", "written", "", true);
+    }
+    EXPECT_TRUE(req.starts_with("GET /v1/public "));
+    EXPECT_EQ(req.find("Authorization:"), std::string::npos);
+    EXPECT_TRUE(req.ends_with("\r\n\r\n"));
+    return http_json(200, "OK", "public", "", true);
+  });
+
+  {
+    RestConfig cfg;
+    cfg.api_key = "sk_test_key";
+    cfg.base_url = server.base_url() + "/v1";
+    cfg.timeout = std::chrono::seconds(2);
+    RestClient client(cfg);
+    auto write = client.post_raw("/write", R"({"quantity":1})");
+    ASSERT_TRUE(write.ok()) << write.error().message;
+    EXPECT_EQ(write->body, "written");
+    auto read = client.get_raw("/public", {}, false);
+    ASSERT_TRUE(read.ok()) << read.error().message;
+    EXPECT_EQ(read->body, "public");
+    EXPECT_EQ(server.accepted_connections(), 1);
+  }
 }
 
 TEST(CurlTransport, HeaderResetOn100ContinueAnd301) {

@@ -25,6 +25,8 @@ struct StreamConfig {
   std::string path = "/v1/stream";
 
   bool auto_reconnect = true;
+  /// Bounds for ordinary retries. Provider connection-limit retries wait at
+  /// least 45 seconds; reconnecting_too_fast waits at least one minute.
   std::chrono::milliseconds reconnect_min_backoff{1000};
   std::chrono::milliseconds reconnect_max_backoff{30000};
   /// Fraction (0..1) of random jitter subtracted from a reconnect delay.
@@ -61,8 +63,8 @@ struct StreamConfig {
 /// Handler strings/spans are valid only until the handler returns.
 ///
 /// Threading and lifetime contract:
-///  - All callbacks (including on_connection/on_error) run on the client's I/O
-///    thread. Never block in a handler.
+///  - Except for synchronous configuration errors, callbacks run on the
+///    client's I/O thread. Never block in a handler.
 ///  - Objects referenced by callback arguments (string_view / span / raw_json)
 ///    are valid only until the handler returns.
 ///  - subscribe()/unsubscribe() are thread-safe and non-blocking; the frame is
@@ -72,8 +74,8 @@ struct StreamConfig {
 ///  - stop() may be called from any thread. When called from inside a handler
 ///    it requests shutdown without joining (the thread exits after the handler
 ///    returns); a later stop()/destructor from another thread joins it.
-///  - After stop(), start() may be called again for a fresh connection;
-///    subscriptions do not survive a stop/start cycle.
+///  - Restart or destroy the client outside its I/O thread. start() on that
+///    thread is a no-op; subscriptions do not survive a stop/start cycle.
 ///  - start() reports configuration errors (missing API key) synchronously via
 ///    on_error with code "config_error".
 struct StreamHandlers {
@@ -87,6 +89,7 @@ struct StreamHandlers {
   std::function<void(const Welcome&)> on_welcome;
   std::function<void(const Subscribed&)> on_subscribed;
   std::function<void(const FeedEvent&)> on_feed;
+  /// ticks_lagged signals missing prints on this connection.
   std::function<void(const Warning&)> on_warning;
   std::function<void(const StreamError&)> on_error;
   std::function<void(const Pong&)> on_pong;
@@ -114,9 +117,12 @@ class StreamClientImpl;
 
 /// WebSocket streaming client for the six Tickstream channels.
 ///
-/// One I/O thread; callbacks run on that thread only. subscribe()/unsubscribe()
+/// One I/O thread; see StreamHandlers for callback rules. subscribe()/unsubscribe()
 /// are thread-safe and non-blocking. Subscriptions are desired state: after a
 /// reconnect the client re-sends every active subscription.
+/// The stream does not replay missed ticks. Use on_warning (ticks_lagged) and
+/// on_connection (Disconnected) to mark gaps and queue application backfill
+/// outside the I/O thread.
 class StreamClient {
  public:
   StreamClient(StreamConfig config, StreamHandlers handlers);
@@ -126,7 +132,8 @@ class StreamClient {
   StreamClient(StreamClient&&) noexcept;
   StreamClient& operator=(StreamClient&&) noexcept;
 
-  /// Starts the I/O thread and begins connecting. Non-blocking.
+  /// Begins connecting asynchronously. After a callback requested stop,
+  /// joins the previous I/O thread before restarting. No-op on that thread.
   void start();
 
   /// Adds a subscription. Empty symbols or an invalid channel produce an
@@ -144,8 +151,8 @@ class StreamClient {
   /// Removes a subscription. No-op for an invalid/unknown handle.
   void unsubscribe(SubscriptionId id);
 
-  /// Stops the client, closes the connection and joins the I/O thread. No
-  /// callback runs after stop() returns.
+  /// Requests shutdown. Outside the I/O thread, also joins it before returning.
+  /// From a handler, this stops dispatch without joining the current thread.
   void stop();
 
   StreamStats stats() const;

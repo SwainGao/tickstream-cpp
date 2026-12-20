@@ -2,19 +2,22 @@
 
 C++20 low-latency client for Tickstream market data (CME futures and options).
 
+[中文开发报告](docs/REVIEW.zh-CN.md) · [L1 修复与验收](docs/l1/README.md) · [混合行情](docs/l1/HYBRID.zh-CN.md) · [Performance and reproduction](docs/PERFORMANCE.md)
+
 ## Highlights
 
 - **Public value types** for every streaming frame (`types.hpp`), including
   `BookSide::Unknown` / `L3Action::Unknown`, local monotonic `recv_ts_ns`,
   `BookFrame::tsu`, `FlashEvent::price`/`size`, `Welcome::capabilities`, and
   `StreamError::symbol`/`requires_plan`.
-- **Zero-allocation frame parser** (`src/frame_parser.{hpp,cpp}`) with compact
-  direct fast paths for `tick`, `bbo`, `l3`, and `book` frames, exact 0-ULP
-  Clinger IEEE-754 number parsing, non-ASCII-safe SWAR digit scanning, dirty-padding
-  safety, JSON `null` tolerance, and full RFC 8259 `simdjson` on-demand fallback.
+- **Reusable frame parser** (`src/frame_parser.{hpp,cpp}`): direct key matching
+  for compact `tick`, `bbo` and `l3`; SSE2 digit masks for common `book` levels
+  with a portable scalar path. Prices use exact decimal scaling under the default
+  IEEE-754 rounding mode. Integer fields avoid a round trip through `double`.
+  Storage is reused after warm-up; other layouts use simdjson On-Demand.
 - **WebSocket streaming client** (`StreamClient`) on Boost.Beast:
   - Single `io_context{1}` I/O thread with optional Linux thread name & CPU pinning
-  - `shared_ptr<Connection>` transport lifetime (zero async UAF / dangling writes)
+  - `shared_ptr<Connection>` keeps transport storage alive for async operations
   - TLS CA + hostname verification (`host_name_verification`), RFC 6066 IP SNI
     guard, and TLS 1.3 session resumption cache across reconnects
   - `TCP_NODELAY`, configurable `SO_RCVBUF`, `connect_timeout` covering DNS+TLS+WS,
@@ -25,9 +28,9 @@ C++20 low-latency client for Tickstream market data (CME futures and options).
     safety; safe `start()` after `stop()`; movable PIMPL handle
 - **REST client** (`RestClient`) on libcurl:
   - Typed market-data endpoints (`symbols`, `public/metrics`, `quote`, `ticks`,
-    `l3`, `history/ticks`, `history/book`, `options/chain`, 14 `OptionRequest`
+    `l3`, `history/ticks`, `history/book`, `options`, `options/chain`, 14 `OptionRequest`
     row types, `expirations`, `strikes`) plus generic `get_raw`/`post_raw`
-  - Safe `std::call_once` global init, pooled `CURL*` handles owned by the
+  - Checked one-time initialization, up to 16 idle `CURL*` handles per
     transport, exception-safe callbacks, response size cap, `100 Continue` header
     reset, `CURLOPT_ERRORBUFFER`, `CONNECTTIMEOUT_MS`, `TCP_NODELAY`, protocol
     restriction, and custom CA bundle support
@@ -38,6 +41,10 @@ C++20 low-latency client for Tickstream market data (CME futures and options).
 - **`SpscRing<T>`**: bounded lock-free single-producer/single-consumer ring with
   cache-line-separated producer/consumer indices, cached peer indices, `memcpy`
   raw aligned storage, batch push/pop, and overflow/underflow guards.
+
+For a live option chain use `client.get_live_option_chain("QQQ")` (the Python
+and Rust SDKs’ `/options?underlying=QQQ`). Existing `get_option_chain("QQQ")`
+calls continue to request `/options/chain?symbol=QQQ`.
 
 ## Build
 
@@ -53,9 +60,9 @@ Presets are also provided in `CMakePresets.json` (`release`, `asan`, `tsan`):
 cmake --preset release && cmake --build --preset release
 ```
 
-`tools/verify.sh release|san|tsan|bench` runs the Release tests, ASan+UBSan
-(with `-fno-sanitize-recover=all` and `halt_on_error=1`), TSan, or benchmarks.
-All 113 automated tests are offline (fixture replay, loopback WebSocket, and
+`tools/verify.sh release|san|tsan|hybrid|bench` runs the Release tests, ASan+UBSan
+(with `-fno-sanitize-recover=all` and `halt_on_error=1`), TSan, hybrid validation, or benchmarks.
+All automated tests are offline (fixture replay, loopback WebSocket, and
 POSIX loopback HTTP).
 
 Requirements: C++20 compiler, CMake >= 3.24, Threads, Boost >= 1.81 (headers),
@@ -79,14 +86,93 @@ In FetchContent mode, amalgamated `simdjson.cpp` is compiled into
 `-DTS_USE_SYSTEM_DEPS=ON` to avoid duplicate symbols). `find_package(tickstream)`
 may safely be called multiple times in the same configure tree.
 
+## Futures L1: snapshots, ticks and gaps
+
+Use a [root symbol](https://tick-stream.xyz/docs/symbols) such as `SI`, not the
+current expiry shown in `get_symbols()`. The series rolls automatically.
+`get_quote()` returns a snapshot, not a stream of bid/ask sizes. For stricter
+checks, set `RestConfig::strict_l1_parsing = true` before constructing the
+client. This checks required quote fields and tick page counts, types and
+echoed symbols. It does not prove that a page is complete or a quote is fresh.
+Rebuild consumers with the matching library: `RestConfig` and `Quote` grew.
+
+When a connection drops or `on_warning` reports `ticks_lagged`, mark a gap.
+Resubscription does not replay trades. On a separate worker, call
+`tickstream::backfill_ticks(config, gap, committed)` from
+[`tick_backfill.hpp`](include/tickstream/tick_backfill.hpp). Use a closed-off
+recent interval `TickGap{"SI", start_sec, end_sec, max_pages}` in UTC, end
+exclusive. Supply the complete ordered prefix already processed in the first
+second, or replace the whole interval rather than appending. Only commit on
+success. This is explicit REST work, with one request per page and no retries.
+
+Manual examples use `TICKSTREAM_API_KEY` from the environment. `ts_smoke SI`
+checks an L1 quote and ticks; `--book` adds L2. `ts_two_conn_smoke` uses two
+connections. Exit codes: 0 data received, 1 failure or unconfirmed, 2 usage or
+missing key, 3 confirmed but missing data. These examples are separate from
+the [bounded SI comparison](docs/l1/README.md).
+
+### Hybrid L1: streaming trades with a sampled spread
+
+Build with both REST and streaming enabled. Use one
+[`HybridClient`](include/tickstream/hybrid_client.hpp) per root, with a key
+in `TICKSTREAM_API_KEY`. In the application that owns the session:
+
+```cpp
+#include <tickstream/hybrid_client.hpp>
+
+tickstream::HybridConfig config;
+config.symbol = "SI";
+config.rest.timeout = std::chrono::seconds(5);
+tickstream::HybridClient feed(config);
+if (!feed.start()) return 1;
+
+// On each consumer iteration, read a new snapshot:
+const auto state = feed.snapshot();
+if (state.ready()) {
+  // state.trade.price is from WS; state.quote.mid and spread are sampled.
+  // state.volume.buy and sell count contracts received in the last second.
+}
+// On shutdown:
+feed.stop();
+```
+
+`start()` is asynchronous. For every trade or quote, pass optional handlers
+as the second and third constructor arguments (see the [example](examples/hybrid_smoke.cpp)).
+They run on separate threads, can overlap, and must return promptly. A handler
+can request shutdown with `stop()`; call it again on the owner thread to join
+before destruction. Start and destroy only on the owner thread. A stopped client is single-use.
+The quote worker waits for subscription confirmation, reuses one REST client
+and waits at least one second **after** each response by default. While waiting
+for confirmation, it reports `HybridFailure::SubscriptionTimeout` after the
+configured interval from WS upgrade (default 10 seconds, zero disables). A request in
+progress may complete before shutdown. Set `max_quotes` for a bounded session.
+
+`trade_fresh` and `quote_fresh` age independently on every snapshot. By default
+both source and local age must be under three seconds. `ready()` also rejects
+a gap, overflow, failure or shutdown. The gap flag stays set across reconnect:
+reconcile the missing interval separately and start a new session. Never use
+the last sampled quote as a trade-time book or infer missing sizes.
+
+Run `tools/verify.sh hybrid` from the repository root (Python 3, Tornado, Ninja,
+GNU timeout). It builds Release, tests the SDK and credential selectors, runs
+the local dual-protocol smoke and checks a million synthetic trades. For just
+the six loopback scenarios on an existing build, run `python3 -I -B tools/hybrid/run.py`.
+Neither command uses live credentials. See the [SI validation guide](docs/l1/HYBRID.zh-CN.md)
+for scope, limits and Secret Service setup. For the optional desktop keyring, copy
+[`config/hybrid.example.json`](config/hybrid.example.json) to `config/hybrid.json`
+only if missing, then choose a local profile name. Never put a key in either file.
+
 ## Threading model and lifecycle
 
-- `StreamClient`: one I/O thread per client; all handlers run on it and must
-  not block. `subscribe()`/`unsubscribe()` are thread-safe and non-blocking;
+- `StreamClient`: one I/O thread per client; handlers must not block. Configuration
+  errors from `start()` are reported synchronously on the caller’s thread.
+  `subscribe()`/`unsubscribe()` are thread-safe and non-blocking;
   subscriptions are ref-counted per `(channel, symbol)` and re-sent after
   reconnect. `stop()` from inside a handler requests shutdown without
   deadlocking; a later `stop()` or destructor from another thread joins.
-  `start()` after `stop()` reconnects fresh (subscriptions do not survive).
+  Restart or destroy the client outside its I/O thread. Calling `start()` from
+  that thread has no effect. Restarting creates a fresh session without old
+  subscriptions. Copy strings and spans before the handler returns.
 - `RestClient`: synchronous and safe for concurrent calls from multiple
   threads; `CURL*` handles are pooled inside `CurlTransport`.
 - Multi-connection fan-in: run one `StreamClient` per connection and push owned
@@ -97,7 +183,7 @@ may safely be called multiple times in the same configure tree.
 ## Layout
 
 - `include/tickstream/` — public headers (`types.hpp`, `error.hpp`, `version.hpp`,
-  `stream_client.hpp`, `rest_client.hpp`, `spsc_ring.hpp`,
+  `stream_client.hpp`, `rest_client.hpp`, `hybrid_client.hpp`, `tick_backfill.hpp`, `spsc_ring.hpp`,
   `detail/http_transport.hpp`)
 - `src/` — library implementation, internal `util.hpp`, `frame_parser`, and
   `stream_engine`
@@ -105,7 +191,7 @@ may safely be called multiple times in the same configure tree.
   WebSocket integration/lifecycle/multi-connection tests, and POSIX loopback
   `CurlTransport` tests
 - `examples/` — manual live smoke tools (`ts_smoke`, `ts_two_conn_smoke`)
-- `benchmarks/` — Google Benchmark microbenchmarks, latency histograms, and
+- `benchmarks/` — Google Benchmark microbenchmarks, latency histograms, allocation probe, and
   multi-connection throughput benchmark (see `docs/PERFORMANCE.md`)
 - `docs/` — performance measurements and notes
 - `ref/` — read-only clones of the official Python/Rust SDKs (git-ignored)

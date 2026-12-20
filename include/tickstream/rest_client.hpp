@@ -35,6 +35,11 @@ struct RestConfig {
   std::string ca_file;
   /// Maximum response body size accepted by the default libcurl transport.
   std::size_t max_response_bytes = 64u * 1024u * 1024u;
+  /// Validate required /quote fields and tick rows in /ticks and /history/ticks.
+  /// Tick pages must match the count, the requested symbol (if echoed), and carry
+  /// a boolean truncated flag. Zero-count pages may omit ticks and truncated.
+  /// Invalid data returns ErrorCategory::Parse. The default keeps permissive decoding.
+  bool strict_l1_parsing = false;
 };
 
 namespace detail {
@@ -88,6 +93,9 @@ struct Quote {
   bool delayed = false;
   std::int64_t delay_secs = 0;
   std::string raw;
+  /// Whether the server supplied the corresponding well-typed delay field.
+  bool has_delayed = false;
+  bool has_delay_secs = false;
   std::string_view raw_json() const noexcept { return raw; }
 };
 
@@ -360,7 +368,10 @@ class RestClient {
   Result<L3Page> get_l3(const L3Query& query) const;
   Result<TickHistory> get_history_ticks(const HistoryQuery& query) const;
   Result<BookHistory> get_history_book(const BookHistoryQuery& query) const;
+  /// Options request family: /v1/options/chain?symbol=...
   Result<OptionChainResult> get_option_chain(std::string_view underlying) const;
+  /// Live full-chain snapshot: /v1/options?underlying=...
+  Result<OptionChainResult> get_live_option_chain(std::string_view underlying) const;
   Result<OptionRows> get_option_rows(OptionRequest type, const OptionQuery& query) const;
   Result<Expirations> get_option_expirations(std::string_view symbol) const;
   Result<Strikes> get_option_strikes(std::string_view symbol, std::string_view expiration) const;

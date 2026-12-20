@@ -1,5 +1,6 @@
 #include "frame_parser.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -8,6 +9,10 @@
 #include <span>
 #include <string>
 #include <utility>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace tickstream::detail {
 namespace {
@@ -43,39 +48,73 @@ inline bool get_opt_double(value v, double& out) {
   return get_double(v, out);
 }
 
-inline bool double_to_i64_safe(double d, std::int64_t& out) noexcept {
-  if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
-    return false;
+inline bool is_digit(char c) noexcept { return static_cast<unsigned>(c - '0') <= 9u; }
+
+// Cold path for integer fields written as JSON decimals/exponents. Going via
+// double would silently change 9007199254740993.0 or accept rounded fractions.
+// Keep at most 19 significant digits and account for trailing zeros by scale.
+bool decimal_i64(const char*& p, const char* e, std::int64_t& out) noexcept {
+  const bool neg = p < e && *p == '-';
+  if (neg) ++p;
+  if (p == e || !is_digit(*p) || (*p == '0' && e - p > 1 && is_digit(p[1]))) return false;
+  char digits[20];
+  char* first = digits + neg;
+  if (neg) digits[0] = '-';
+  std::int64_t n = 0, significant = 0;
+  auto scan = [&] {
+    while (p < e && is_digit(*p)) {
+      if (*p != '0' || n != 0) {
+        if (n < 19) first[n] = *p;
+        ++n;
+        if (*p != '0') significant = n;
+      }
+      ++p;
+    }
+  };
+  scan();
+  std::int64_t fraction = 0;
+  if (p < e && *p == '.') {
+    const char* start = ++p;
+    scan();
+    fraction = p - start;
+    if (!fraction) return false;
   }
-  out = static_cast<std::int64_t>(d);
-  return true;
+  std::int64_t exponent = 0;
+  if (p < e && (*p == 'e' || *p == 'E')) {
+    ++p;
+    const bool minus = p < e && *p == '-';
+    if (minus || (p < e && *p == '+')) ++p;
+    if (p == e || !is_digit(*p)) return false;
+    while (p < e && is_digit(*p)) {
+      // Larger than any possible simdjson document length.
+      if (exponent < (1LL << 32)) exponent = 10 * exponent + (*p - '0');
+      ++p;
+    }
+    if (minus) exponent = -exponent;
+  }
+  if (!n) {
+    out = 0;
+    return true;
+  }
+  const auto width = n - fraction + exponent;
+  if (width < significant || width > 19) return false;
+  for (; n < width; ++n) first[n] = '0';
+  return std::from_chars(digits, first + width, out).ec == std::errc{};
 }
 
 inline bool get_i64(value v, std::int64_t& out) {
-  std::int64_t x = 0;
-  if (v.get_int64().get(x) == simdjson::SUCCESS) {
-    out = x;
-    return true;
-  }
-  // Tolerate integer-valued JSON floats (e.g. 3.0) when safely representable.
-  double d = 0;
-  if (v.get_double().get(d) == simdjson::SUCCESS && std::trunc(d) == d) {
-    return double_to_i64_safe(d, out);
-  }
-  return false;
+  if (v.get_int64().get(out) == simdjson::SUCCESS) return true;
+  auto token = v.raw_json_token();
+  const char* p = token.data();
+  const char* e = p + token.size();
+  if (!decimal_i64(p, e, out)) return false;
+  while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p;
+  return p == e;
 }
 
 inline bool get_opt_i64(value v, std::int64_t& out) {
   if (consume_null(v)) return true;
   return get_i64(v, out);
-}
-
-inline bool get_opt_u64(value v, std::uint64_t& out) {
-  if (consume_null(v)) return true;
-  std::uint64_t x = 0;
-  if (v.get_uint64().get(x) != simdjson::SUCCESS) return false;
-  out = x;
-  return true;
 }
 
 inline bool get_opt_bool(value v, bool& out) {
@@ -112,6 +151,8 @@ bool for_each_field(object& obj, Fn&& fn) {
     field fld;
     if (std::move(res).get(fld) != simdjson::SUCCESS) return false;
     std::string_view key = fld.escaped_key();
+    if (key.find('\\') != std::string_view::npos &&
+        fld.unescaped_key().get(key) != simdjson::SUCCESS) return false;
     if (!fn(key, fld.value())) return false;
   }
   return true;
@@ -127,8 +168,6 @@ inline std::uint64_t load_u64(const char* p) noexcept {
   return v;
 }
 
-inline bool is_digit(char c) noexcept { return static_cast<unsigned>(c - '0') <= 9u; }
-
 // Exact non-ASCII-safe SWAR non-digit mask: bit 7 is set for every byte NOT in
 // ['0'..'9']. Zero cross-byte carry for all 256 byte values (max lo+0x76 = 0xF5).
 inline std::uint64_t nondigit_mask(std::uint64_t v) noexcept {
@@ -137,24 +176,15 @@ inline std::uint64_t nondigit_mask(std::uint64_t v) noexcept {
   return (((lo ^ 0x3030303030303030ULL) + 0x7676767676767676ULL) | hi) & 0x8080808080808080ULL;
 }
 
-inline std::uint64_t parse_8digits(std::uint64_t v) noexcept {
+// Convert the k leading ASCII digits (1..8) to numeric bytes, shifting
+// away all following input. Zero bits are already numeric left padding.
+inline std::uint64_t parse_k_digits(std::uint64_t v, int k) noexcept {
   const std::uint64_t mask = 0x000000FF000000FFULL;
   const std::uint64_t mul1 = 0x000F424000000064ULL;
   const std::uint64_t mul2 = 0x0000271000000001ULL;
-  v -= 0x3030303030303030ULL;
+  v = (v ^ 0x3030303030303030ULL) << (8 * (8 - k));
   v = (v * 10) + (v >> 8);
-  v = (((v & mask) * mul1) + (((v >> 16) & mask) * mul2)) >> 32;
-  return v;
-}
-
-// Left-pads with ASCII '0' so the k leading digit bytes (1 <= k <= 8) sit in
-// the high bytes and parse_8digits returns their exact integer value.
-inline std::uint64_t parse_k_digits(std::uint64_t v, int k) noexcept {
-  if (k == 8) return parse_8digits(v);
-  const unsigned shift = static_cast<unsigned>(8 - k) * 8u;
-  const std::uint64_t mask = (1ULL << shift) - 1ULL;
-  const std::uint64_t padded = (v << shift) | (0x3030303030303030ULL & mask);
-  return parse_8digits(padded);
+  return (((v & mask) * mul1) + (((v >> 16) & mask) * mul2)) >> 32;
 }
 
 static constexpr std::uint64_t kIntPow10[9] = {
@@ -167,58 +197,14 @@ static constexpr double kPow10[9] = {
 };
 
 inline bool parse_int_slow(const char*& p, const char* e, std::int64_t& out) noexcept {
-  const char* start = p;
-  if (p >= e) return false;
-  if (*p == '+') return false;  // RFC 8259 forbids leading '+'
-  bool neg = false;
-  if (*p == '-') {
-    neg = true;
-    ++p;
-    if (p >= e) return false;
+  const char* first = p + (p < e && *p == '-');
+  if (e - first > 1 && *first == '0' && is_digit(first[1])) return false;
+  auto res = std::from_chars(p, e, out);
+  if (res.ptr < e && (*res.ptr == '.' || *res.ptr == 'e' || *res.ptr == 'E')) {
+    return decimal_i64(p, e, out);
   }
-  if (!is_digit(*p)) return false;
-  // RFC 8259 forbids leading zero before another digit (e.g. 01, -00).
-  if (*p == '0' && p + 1 < e && is_digit(p[1])) return false;
-
-  std::uint64_t value = 0;
-  int digits = 0;
-  while (p < e && is_digit(*p)) {
-    if (digits < 18) {
-      value = value * 10ULL + static_cast<std::uint64_t>(*p - '0');
-    }
-    ++digits;
-    ++p;
-  }
-  if (digits > 18) {
-    p = start;
-    auto res = std::from_chars(p, e, out);
-    if (res.ec != std::errc()) return false;
-    p = res.ptr;
-    if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) return false;
-    return true;
-  }
-  if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) {
-    p = start;
-    double d = 0;
-    auto res = std::from_chars(p, e, d);
-    if (res.ec != std::errc()) return false;
-    if (!double_to_i64_safe(d, out) || std::trunc(d) != d) return false;
-    p = res.ptr;
-    return true;
-  }
-  if (neg) {
-    if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL) {
-      return false;
-    }
-    out = (value == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL)
-              ? std::numeric_limits<std::int64_t>::min()
-              : -static_cast<std::int64_t>(value);
-  } else {
-    if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-      return false;
-    }
-    out = static_cast<std::int64_t>(value);
-  }
+  if (res.ec != std::errc{}) return false;
+  p = res.ptr;
   return true;
 }
 
@@ -235,7 +221,7 @@ inline bool parse_int_exact(const char*& p, const char* e, std::int64_t& out) no
   } else if (*p == '+') {
     return false;
   }
-  if (p + 8 > e) {
+  if (e - p < 8) {
     p = start;
     return parse_int_slow(p, e, out);
   }
@@ -248,7 +234,7 @@ inline bool parse_int_exact(const char*& p, const char* e, std::int64_t& out) no
   p += k1;
 
   if (k1 == 8 && p < e && is_digit(*p)) {
-    if (p + 8 <= e) {
+    if (e - p >= 8) {
       const std::uint64_t v2 = load_u64(p);
       const std::uint64_t m2 = nondigit_mask(v2);
       const int k2 = m2 ? (std::countr_zero(m2) >> 3) : 8;
@@ -296,7 +282,7 @@ inline bool parse_double_exact(const char*& p, const char* e, double& out) noexc
 
   std::uint64_t mant = 0;
   int int_digits = 0;
-  if (p + 8 <= e) {
+  if (e - p >= 8) {
     const std::uint64_t v = load_u64(p);
     const std::uint64_t m = nondigit_mask(v);
     const int k = m ? (std::countr_zero(m) >> 3) : 8;
@@ -309,8 +295,10 @@ inline bool parse_double_exact(const char*& p, const char* e, double& out) noexc
       // >8 integer digits: read remaining up to 15 total digits.
       while (p < e && is_digit(*p)) {
         if (int_digits >= 15) {
-          p = start;
-          auto res = std::from_chars(p, e, out);
+          // from_chars accepts "123...456." and "123...456.e1"; JSON does not.
+          while (p < e && is_digit(*p)) ++p;
+          if (p < e && *p == '.' && (e - p < 2 || !is_digit(p[1]))) return false;
+          auto res = std::from_chars(start, e, out);
           if (res.ec != std::errc() || !std::isfinite(out)) return false;
           p = res.ptr;
           return true;
@@ -335,7 +323,7 @@ inline bool parse_double_exact(const char*& p, const char* e, double& out) noexc
   if (p < e && *p == '.') {
     ++p;
     if (p >= e || !is_digit(*p)) return false;  // trailing '.' is invalid JSON
-    if (p + 8 <= e) {
+    if (e - p >= 8) {
       const std::uint64_t vf = load_u64(p);
       const std::uint64_t mf = nondigit_mask(vf);
       const int kf = mf ? (std::countr_zero(mf) >> 3) : 8;
@@ -439,7 +427,7 @@ bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
     ++p;
     return true;
   }
-  out.reserve(out.size() + static_cast<std::size_t>(e - p) / 10 + 4);
+  if (!out.capacity()) out.reserve(32);
   while (true) {
     skip_ws();
     if (p >= e || *p != '[') return false;
@@ -599,7 +587,8 @@ bool parse_object(object& obj, ParsedFrame& out) {
                condition = 0;
   bool snap = false, inferred = false, has_id = false;
   std::uint64_t id = 0;
-  std::uint32_t count = 0;
+  std::uint64_t count = 0;
+  bool invalid_count = false;
   bool has_bids = false, has_asks = false, has_caps = false, has_subs = false;
   bool has_sym_array = false;
   std::size_t syms_start = 0, syms_len = 0;
@@ -691,10 +680,8 @@ bool parse_object(object& obj, ParsedFrame& out) {
         if (k == "state") return get_opt_sv(fv, state_s);
         if (k == "count") {
           if (consume_null(fv)) return true;
-          std::uint64_t c = 0;
-          if (fv.get_uint64().get(c) == simdjson::SUCCESS) {
-            count = static_cast<std::uint32_t>(c);
-          }
+          // The type may arrive later; other frame types can use their own count.
+          invalid_count = fv.get_uint64().get(count) != simdjson::SUCCESS;
           return true;
         }
         if (k == "error") {
@@ -865,6 +852,7 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.book.tsu = tsu;
     out.book.raw = out.raw;
   } else if (type == "l3") {
+    if (!std::in_range<std::int32_t>(snap_i) || !std::in_range<std::int32_t>(snap_rows)) return false;
     out.kind = FrameKind::L3;
     out.l3.symbol = symbol;
     out.l3.contract = contract;
@@ -884,6 +872,7 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.l3.ns = ns;
     out.l3.raw = out.raw;
   } else if (type == "option_trade") {
+    if (!std::in_range<std::int32_t>(exchange) || !std::in_range<std::int32_t>(condition)) return false;
     out.kind = FrameKind::OptionTrade;
     out.option_trade.symbol = symbol;
     out.option_trade.expiry = expiry;
@@ -910,9 +899,11 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.flash.size = size;
     out.flash.raw = out.raw;
   } else if (type == "chain" || type == "options" || type == "option_chain") {
+    if (invalid_count || !std::in_range<std::uint32_t>(count)) return false;
     out.kind = FrameKind::OptionChain;
     out.chain.symbol = symbol;
-    out.chain.count = count == 0 ? static_cast<std::uint32_t>(out.chain_rows.size()) : count;
+    out.chain.count = count == 0 ? static_cast<std::uint32_t>(out.chain_rows.size())
+                                 : static_cast<std::uint32_t>(count);
     if (!out.chain_rows.empty()) {
       out.chain.rows =
           std::span<const OptionChainRow>(out.chain_rows.data(), out.chain_rows.size());
@@ -939,6 +930,7 @@ bool parse_object(object& obj, ParsedFrame& out) {
       out.welcome.futures.delayed = w_futures_delayed;
     }
     if (has_welcome_options) {
+      if (!std::in_range<std::int32_t>(w_options_level)) return false;
       out.welcome.has_options = true;
       out.welcome.options.plan = w_options_plan;
       out.welcome.options.level = static_cast<std::int32_t>(w_options_level);
@@ -1011,6 +1003,14 @@ struct JsonScanner {
     }
     return false;
   }
+  // Check the entire quoted key and colon in one bounded comparison.
+  // No scanning of key strings; whitespace/escaped keys use simdjson.
+  template <std::size_t N>
+  bool key(const char (&literal)[N]) noexcept {
+    if (static_cast<std::size_t>(e - p) < N - 1 || std::memcmp(p, literal, N - 1)) return false;
+    p += N - 1;
+    return true;
+  }
   bool string(std::string_view& out) noexcept {
     ws();
     if (p >= e || *p != '"') return false;
@@ -1057,88 +1057,72 @@ struct JsonScanner {
       return true;
     }
     const std::size_t base = levels.size();
-    const std::size_t max_add = static_cast<std::size_t>(e - p) / 5 + 2;
-    levels.reserve(base + max_add);
+    // One bounded first allocation, then grow only for actual levels.
+    // Trailing extension data must not inflate a per-connection high-water mark.
+    if (!levels.capacity()) {
+      const auto estimate = static_cast<std::size_t>(e - p) / sizeof(Level);
+      levels.reserve(std::bit_ceil(std::clamp<std::size_t>(estimate, 8, 1024)));
+    }
 
     auto fail = [&] {
       levels.resize(base);
       return false;
     };
 
+#if defined(__SSE2__)
+    // Reuse offsets while successive digit masks match. The delimiter
+    // bytes and leading zeros still have to be checked for every row.
+    unsigned layout = 0, used = 0;
+    int dot = 0, comma = 0, end = 0;
+#endif
     for (;;) {
-      const char* const level_start = p;
-      // Fast inline path: 1('[') + 1('-') + 7(int) + 1('.') + 7(frac) + 1(',') + 8(size load) + 2('],') = 28.
-      if (p + 28 <= e) {
-        if (*p != '[') return fail();
-        ++p;
-        const bool neg = (*p == '-');
-        p += neg;
-
-        const std::uint64_t vp = load_u64(p);
-        const std::uint64_t mp = nondigit_mask(vp);
-        if (mp != 0) {
-          const int kp = std::countr_zero(mp) >> 3;
-          if (kp == 0 || (kp > 1 && *p == '0')) return fail();
-          const unsigned shift_p = static_cast<unsigned>(8 - kp) * 8u;
-          std::uint64_t mant =
-              parse_8digits((vp << shift_p) | (0x3030303030303030ULL & ((1ULL << shift_p) - 1ULL)));
-          p += kp;
-
-          double price;
-          if (*p == '.') {
-            ++p;
-            const std::uint64_t vf = load_u64(p);
-            const std::uint64_t mf = nondigit_mask(vf);
-            if (mf == 0) goto slow_level;
-            const int kf = std::countr_zero(mf) >> 3;
-            if (kf == 0) return fail();
-            const unsigned shift_f = static_cast<unsigned>(8 - kf) * 8u;
-            const std::uint64_t frac = parse_8digits(
-                (vf << shift_f) | (0x3030303030303030ULL & ((1ULL << shift_f) - 1ULL)));
-            p += kf;
-            mant = mant * kIntPow10[kf] + frac;  // <= 14 digits < 2^53: exact
-            price = static_cast<double>(mant) / kPow10[kf];  // 0-ULP IEEE-754 exact
-          } else {
-            price = static_cast<double>(mant);
+      // Locate all three separators in parallel, instead of waiting for the
+      // integer scan to start the fractional scan and then the size scan.
+#if defined(__SSE2__)
+      if (e - p >= 24 && *p == '[') {
+        const char* digits = p + 1;
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(digits));
+        // Wrap '0'..'9' onto [-128,-119]. Every other byte is greater.
+        const auto biased = _mm_add_epi8(bytes, _mm_set1_epi8(80));
+        unsigned mask = _mm_movemask_epi8(_mm_cmpgt_epi8(biased, _mm_set1_epi8(-119)));
+        if (!used || (mask & used) != layout) {
+          const auto original = mask;
+          dot = std::countr_zero(mask);
+          // Integer prices have only two separators. Represent the absent
+          // fractional part by making dot and comma coincide.
+          if (dot < 16 && digits[dot] == '.') mask &= mask - 1;
+          comma = std::countr_zero(mask);
+          mask &= mask - 1;
+          end = std::countr_zero(mask);
+          used = end < 16 ? (2u << end) - 1u : 0;
+          layout = original & used;
+        }
+        const int frac = comma - dot - 1;
+        const int qty = end - comma - 1;
+        if (dot >= 1 && dot <= 7 && qty >= 1 && qty <= 7 && end < 16 &&
+            (dot == comma || (frac >= 1 && frac <= 7 && digits[dot] == '.')) &&
+            digits[comma] == ',' && digits[end] == ']' &&
+            (dot == 1 || digits[0] != '0') && (qty == 1 || digits[comma + 1] != '0')) {
+          const auto whole = parse_k_digits(load_u64(digits), dot);
+          const auto size = parse_k_digits(load_u64(digits + comma + 1), qty);
+          double price = static_cast<double>(whole);
+          if (dot != comma) {
+            const auto part = parse_k_digits(load_u64(digits + dot + 1), frac);
+            const auto mant = whole * kIntPow10[frac] + part;  // < 10^14 < 2^53
+            price = static_cast<double>(mant) / kPow10[frac];
           }
-
-          if (*p != ',') {
-            if (*p == 'e' || *p == 'E') goto slow_level;
-            return fail();
-          }
-          ++p;
-
-          const std::uint64_t vs = load_u64(p);
-          const std::uint64_t ms = nondigit_mask(vs);
-          if (ms == 0) goto slow_level;
-          const int ks = std::countr_zero(ms) >> 3;
-          if (ks == 0) {
-            if (*p == '-') goto slow_level;
-            return fail();
-          }
-          if (ks > 1 && *p == '0') return fail();
-          const unsigned shift_s = static_cast<unsigned>(8 - ks) * 8u;
-          const std::int64_t size = static_cast<std::int64_t>(parse_8digits(
-              (vs << shift_s) | (0x3030303030303030ULL & ((1ULL << shift_s) - 1ULL))));
-          p += ks;
-
-          if (*p != ']') {
-            if (*p == '.' || *p == 'e' || *p == 'E') goto slow_level;
-            return fail();
-          }
-          ++p;
-
-          levels.push_back(Level{neg ? -price : price, size});
+          levels.push_back({price, static_cast<std::int64_t>(size)});
           ++count;
+          p = digits + end + 1;
           const char c = *p++;
           if (c == ',') continue;
           if (c == ']') return true;
           return fail();
         }
+        used = 0;
       }
+#endif
 
-    slow_level:
-      p = level_start;
       if (p >= e || *p != '[') return fail();
       ++p;
       double price = 0.0;
@@ -1164,55 +1148,50 @@ bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexce
   JsonScanner s{data + 15, data + len};  // after {"type":"tick",
   Tick t;
   std::string_view side_s;
-  while (true) {
-    std::string_view key;
-    if (!s.string(key) || !s.take(':')) return false;
-    switch (key.size()) {
-      case 2:
-        if (key == "ts") {
-          if (!s.number_int(t.ts)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 3:
-        if (key == "tsu") {
-          if (!s.number_int(t.tsu)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 4:
-        if (key == "size") {
+  for (;;) {
+    s.ws();
+    if (s.e - s.p < 2) return false;
+    switch (s.p[1]) {
+      case 's':
+        if (s.key("\"symbol\":")) {
+          if (!s.string(t.symbol)) return false;
+        } else if (s.key("\"size\":")) {
           if (!s.number_int(t.size)) return false;
-        } else if (key == "side") {
+        } else if (s.key("\"side\":")) {
           if (!s.string(side_s)) return false;
-        } else if (key == "exch") {
-          if (!s.string(t.exch)) return false;
         } else {
           return false;
         }
         break;
-      case 5:
-        if (key == "price") {
+      case 'p':
+        if (s.key("\"price\":")) {
           if (!s.number_double(t.price)) return false;
         } else {
           return false;
         }
         break;
-      case 6:
-        if (key == "symbol") {
-          if (!s.string(t.symbol)) return false;
+      case 'e':
+        if (s.key("\"exch\":")) {
+          if (!s.string(t.exch)) return false;
         } else {
           return false;
         }
         break;
-      default:
-        return false;
+      case 't':
+        if (s.key("\"ts\":")) {
+          if (!s.number_int(t.ts)) return false;
+        } else if (s.key("\"tsu\":")) {
+          if (!s.number_int(t.tsu)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default: return false;
     }
-    if (s.take(',')) continue;
-    if (s.take('}')) break;
-    return false;
+    if (s.p == s.e) return false;
+    const char delimiter = *s.p++;
+    if (delimiter == '}') break;
+    if (delimiter != ',') return false;
   }
   s.ws();
   if (s.p != s.e) return false;
@@ -1228,59 +1207,54 @@ bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexce
 bool parse_bbo_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
   JsonScanner s{data + 14, data + len};  // after {"type":"bbo",
   Bbo b;
-  while (true) {
-    std::string_view key;
-    if (!s.string(key) || !s.take(':')) return false;
-    switch (key.size()) {
-      case 2:
-        if (key == "ts") {
-          if (!s.number_int(b.ts)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 3:
-        if (key == "bid") {
-          if (!s.number_double(b.bid)) return false;
-        } else if (key == "ask") {
-          if (!s.number_double(b.ask)) return false;
-        } else if (key == "tsu") {
-          if (!s.number_int(b.tsu)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 6:
-        if (key == "symbol") {
+  for (;;) {
+    s.ws();
+    if (s.e - s.p < 2) return false;
+    switch (s.p[1]) {
+      case 's':
+        if (s.key("\"symbol\":")) {
           if (!s.string(b.symbol)) return false;
         } else {
           return false;
         }
         break;
-      case 7:
-        if (key == "bidSize") {
+      case 'b':
+        if (s.key("\"bid\":")) {
+          if (!s.number_double(b.bid)) return false;
+        } else if (s.key("\"bid_size\":")) {
           if (!s.number_int(b.bid_size)) return false;
-        } else if (key == "askSize") {
+        } else if (s.key("\"bidSize\":")) {
+          if (!s.number_int(b.bid_size)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'a':
+        if (s.key("\"ask\":")) {
+          if (!s.number_double(b.ask)) return false;
+        } else if (s.key("\"ask_size\":")) {
+          if (!s.number_int(b.ask_size)) return false;
+        } else if (s.key("\"askSize\":")) {
           if (!s.number_int(b.ask_size)) return false;
         } else {
           return false;
         }
         break;
-      case 8:
-        if (key == "bid_size") {
-          if (!s.number_int(b.bid_size)) return false;
-        } else if (key == "ask_size") {
-          if (!s.number_int(b.ask_size)) return false;
+      case 't':
+        if (s.key("\"ts\":")) {
+          if (!s.number_int(b.ts)) return false;
+        } else if (s.key("\"tsu\":")) {
+          if (!s.number_int(b.tsu)) return false;
         } else {
           return false;
         }
         break;
-      default:
-        return false;
+      default: return false;
     }
-    if (s.take(',')) continue;
-    if (s.take('}')) break;
-    return false;
+    if (s.p == s.e) return false;
+    const char delimiter = *s.p++;
+    if (delimiter == '}') break;
+    if (delimiter != ',') return false;
   }
   s.ws();
   if (s.p != s.e) return false;
@@ -1297,86 +1271,92 @@ bool parse_l3_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept
   L3Event ev;
   std::string_view action_s, side_s;
   std::int64_t snap_i = 0, snap_rows = 0;
-  while (true) {
-    std::string_view key;
-    if (!s.string(key) || !s.take(':')) return false;
-    switch (key.size()) {
-      case 2:
-        if (key == "ts") {
-          if (!s.number_int(ev.ts)) return false;
-        } else if (key == "ns") {
-          if (!s.number_int(ev.ns)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 3:
-        if (key == "seq") {
-          if (!s.number_int(ev.seq)) return false;
-        } else if (key == "ord") {
-          if (!s.number_int(ev.ord)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 4:
-        if (key == "side") {
-          if (!s.string(side_s)) return false;
-        } else if (key == "size") {
-          if (!s.number_int(ev.size)) return false;
-        } else if (key == "snap") {
-          if (!s.boolean(ev.snap)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 5:
-        if (key == "price") {
-          if (!s.number_double(ev.price)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 6:
-        if (key == "symbol") {
+  for (;;) {
+    s.ws();
+    if (s.e - s.p < 2) return false;
+    switch (s.p[1]) {
+      case 's':
+        if (s.key("\"symbol\":")) {
           if (!s.string(ev.symbol)) return false;
-        } else if (key == "action") {
-          if (!s.string(action_s)) return false;
-        } else if (key == "snap_i") {
+        } else if (s.key("\"side\":")) {
+          if (!s.string(side_s)) return false;
+        } else if (s.key("\"size\":")) {
+          if (!s.number_int(ev.size)) return false;
+        } else if (s.key("\"seq\":")) {
+          if (!s.number_int(ev.seq)) return false;
+        } else if (s.key("\"snap\":")) {
+          if (!s.boolean(ev.snap)) return false;
+        } else if (s.key("\"snap_i\":")) {
           if (!s.number_int(snap_i)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 8:
-        if (key == "contract") {
-          if (!s.string(ev.contract)) return false;
-        } else if (key == "order_id") {
-          if (!s.string(ev.order_id)) return false;
-        } else if (key == "priority") {
-          if (!s.number_int(ev.priority)) return false;
-        } else if (key == "inferred") {
-          if (!s.boolean(ev.inferred)) return false;
-        } else {
-          return false;
-        }
-        break;
-      case 9:
-        if (key == "snap_rows") {
+        } else if (s.key("\"snap_rows\":")) {
           if (!s.number_int(snap_rows)) return false;
         } else {
           return false;
         }
         break;
-      default:
-        return false;
+      case 'c':
+        if (s.key("\"contract\":")) {
+          if (!s.string(ev.contract)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'o':
+        if (s.key("\"order_id\":")) {
+          if (!s.string(ev.order_id)) return false;
+        } else if (s.key("\"ord\":")) {
+          if (!s.number_int(ev.ord)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'a':
+        if (s.key("\"action\":")) {
+          if (!s.string(action_s)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'p':
+        if (s.key("\"price\":")) {
+          if (!s.number_double(ev.price)) return false;
+        } else if (s.key("\"priority\":")) {
+          if (!s.number_int(ev.priority)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'i':
+        if (s.key("\"inferred\":")) {
+          if (!s.boolean(ev.inferred)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 't':
+        if (s.key("\"ts\":")) {
+          if (!s.number_int(ev.ts)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 'n':
+        if (s.key("\"ns\":")) {
+          if (!s.number_int(ev.ns)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default: return false;
     }
-    if (s.take(',')) continue;
-    if (s.take('}')) break;
-    return false;
+    if (s.p == s.e) return false;
+    const char delimiter = *s.p++;
+    if (delimiter == '}') break;
+    if (delimiter != ',') return false;
   }
   s.ws();
   if (s.p != s.e) return false;
+  if (!std::in_range<std::int32_t>(snap_i) || !std::in_range<std::int32_t>(snap_rows)) return false;
   ev.action = l3_action_from(action_s);
   ev.side = book_side_from(side_s);
   ev.snap_i = static_cast<std::int32_t>(snap_i);

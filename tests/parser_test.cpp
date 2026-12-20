@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <simdjson.h>
 
+#include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -795,4 +797,146 @@ TEST(Parser, EarlyStopBatchReturnsTrue) {
       err))
       << err;
   EXPECT_EQ(seen, 1);
+}
+
+TEST(Parser, RejectsNarrowingAndFractionalQuantities) {
+  FrameParser parser;
+  std::string err;
+  for (std::string_view json : {
+           R"({"type":"l3","snap_i":2147483648})",
+           R"({ "type":"l3","snap_rows":-2147483649})",
+           R"({"type":"tick","size":-9223372036854775809})",
+           R"({"type":"tick","size":3.})",
+           R"({"type":"tick","size":9007199254740992.5})",
+           R"({"type":"book","bids":[[1.23,3.]],"asks":[]})",
+           R"({"type":"option_chain","count":4294967296})",
+           R"({"type":"tick","price":1234567890123456.})"}) {
+    simdjson::padded_string buf(json);
+    EXPECT_FALSE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf),
+                                      [](auto&) { ADD_FAILURE() << "invalid frame dispatched"; }, err))
+        << json;
+  }
+}
+
+TEST(Parser, IntegerValuedDecimalsPreserveEveryDigit) {
+  FrameParser parser;
+  std::string err;
+  for (std::string_view json : {
+           R"({"type":"tick","size":9007199254740993.0,"ts":-9223372036854775808,"tsu":9223372036854775807})",
+           R"({ "type":"tick","size":90071992547409930e-1,"ts":-9223372036854775808,"tsu":9223372036854775807})"}) {
+    simdjson::padded_string buf(json);
+    int calls = 0;
+    ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+      ++calls;
+      EXPECT_EQ(f.tick.size, 9007199254740993LL);
+      EXPECT_EQ(f.tick.ts, INT64_MIN);
+      EXPECT_EQ(f.tick.tsu, INT64_MAX);
+    }, err)) << err;
+    EXPECT_EQ(calls, 1);
+  }
+}
+
+TEST(Parser, VaryingBookWidthsAndRetainedStorage) {
+  FrameParser parser;
+  std::string err;
+  std::vector<tickstream::Level> expected;
+  std::string json = R"({"type":"book","symbol":"NQ","bids":[)";
+  for (int i = 0; i < 800; ++i) {
+    char price[64];
+    std::snprintf(price, sizeof(price), "%.*f", (i / 31) % 10,
+                  (i % 47 == 0 ? -1 : 1) * (i * 101.03));
+    const auto size = i % 37 == 0 ? 12345678 : i;
+    if (i) json += ',';
+    json += '[' + std::string(price) + ',' + std::to_string(size) + ']';
+    expected.push_back({std::strtod(price, nullptr), size});
+  }
+  json += R"(],"asks":[[-0.00,1]]})";
+  simdjson::padded_string buf(json);
+  const tickstream::Level* storage = nullptr;
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+      ASSERT_EQ(f.book.bids.size(), expected.size());
+      ASSERT_EQ(f.book.asks.size(), 1u);
+      EXPECT_TRUE(std::signbit(f.book.asks[0].price));
+      for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(f.book.bids[i].price, expected[i].price) << i;
+        EXPECT_EQ(f.book.bids[i].size, expected[i].size) << i;
+      }
+      if (pass) { EXPECT_EQ(f.levels.data(), storage); }
+      storage = f.levels.data();
+      EXPECT_LE(f.levels.capacity(), 2 * f.levels.size());
+    }, err)) << err;
+    ASSERT_NE(storage, nullptr);
+  }
+}
+
+TEST(Parser, EscapedKeyAndMixedLayoutReuse) {
+  FrameParser parser;
+  std::string err;
+  const std::string json =
+      R"([{"type":"tick","pr\u0069ce":12.34,"size":3e0},{"type":"bbo","bidSize":9,"askSize":7}])";
+  simdjson::padded_string buf(json);
+  int calls = 0;
+  ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+    if (++calls == 1) {
+      ASSERT_EQ(f.kind, FrameKind::Tick);
+      EXPECT_EQ(f.tick.price, 12.34);
+      EXPECT_EQ(f.tick.size, 3);
+    } else {
+      ASSERT_EQ(f.kind, FrameKind::Bbo);
+      EXPECT_EQ(f.bbo.bid_size, 9);
+      EXPECT_EQ(f.bbo.ask_size, 7);
+    }
+  }, err)) << err;
+  EXPECT_EQ(calls, 2);
+}
+
+TEST(Parser, BookLayoutCacheRevalidatesEveryByte) {
+  FrameParser parser;
+  std::string err;
+  for (std::string row : {"[5330.14,03]", "[5330:14,15]", "[5330.14;12]", "[5330.14,1x]",
+                          "[5330.14,12}", "[0530.14,12]", "[5\xFF""30.14,12]"}) {
+    const std::string json = R"({"type":"book","bids":[[5330.14,12],)" + row +
+                             R"(,[5330.25,42]],"asks":[[5340.25,16]],"ts":55})";
+    simdjson::padded_string buf(json);
+    EXPECT_FALSE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf),
+                                      [](auto&) { ADD_FAILURE() << "invalid book dispatched"; }, err))
+        << json;
+  }
+}
+
+TEST(Parser, CountValidationOnlyAppliesToChains) {
+  FrameParser parser;
+  std::string err;
+  simdjson::padded_string buf(std::string_view{
+      R"([{"type":"tick","size":5,"count":"external"},{"count":-1,"type":"future"}])"});
+  int calls = 0;
+  ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+    if (++calls == 1) {
+      EXPECT_EQ(f.kind, FrameKind::Tick);
+      EXPECT_EQ(f.tick.size, 5);
+    } else {
+      EXPECT_EQ(f.kind, FrameKind::Unknown);
+    }
+  }, err)) << err;
+  EXPECT_EQ(calls, 2);
+}
+
+TEST(Parser, AlternatingIntegerAndDecimalBookLayouts) {
+  FrameParser parser;
+  std::string err;
+  simdjson::padded_string buf(std::string_view{
+      R"({"type":"book","bids":[[5234,15],[5234,12],[5233.25,18],[5233.14,73],[5232,19],[5231,20]],"asks":[],"ts":1749556800})"});
+  int calls = 0;
+  ASSERT_TRUE(parser.parse_message(buf.data(), buf.size(), capacity_of(buf), [&](auto& f) {
+    ++calls;
+    ASSERT_EQ(f.book.bids.size(), 6u);
+    const tickstream::Level expected[] = {
+        {5234,15}, {5234,12}, {5233.25,18}, {5233.14,73}, {5232,19}, {5231,20}};
+    for (std::size_t i = 0; i < std::size(expected); ++i) {
+      EXPECT_EQ(f.book.bids[i].price, expected[i].price);
+      EXPECT_EQ(f.book.bids[i].size, expected[i].size);
+    }
+  }, err)) << err;
+  EXPECT_EQ(calls, 1);
 }

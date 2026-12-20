@@ -24,15 +24,28 @@ case "${1:-release}" in
     cmake --build build-tsan -j
     ctest --test-dir build-tsan --output-on-failure
     ;;
+  hybrid)
+    unset TICKSTREAM_API_KEY SSLKEYLOGFILE
+    export no_proxy=127.0.0.1,localhost
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DTS_BUILD_REST=ON -DTS_BUILD_STREAM=ON -DTS_BUILD_TESTS=ON -DTS_BUILD_EXAMPLES=ON
+    cmake --build build -j2
+    ctest --test-dir build --output-on-failure
+    python3 -I -B tools/hybrid/test_credentials.py
+    python3 -I -B tools/hybrid/run.py
+    timeout 90s build/tests/tickstream_hybrid_soak "${TS_SOAK_TRADES:-1000000}"
+    ;;
   bench)
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-    cmake --build build -j --target tickstream_bench tickstream_latency_bench tickstream_multi_conn_bench
+    cmake --build build -j --target tickstream_bench tickstream_latency_bench tickstream_multi_conn_bench tickstream_allocations_bench tickstream_l1_bench
     ./build/benchmarks/tickstream_bench
     ./build/benchmarks/tickstream_latency_bench
     ./build/benchmarks/tickstream_multi_conn_bench
+    ./build/benchmarks/tickstream_allocations_bench
+    ./build/benchmarks/tickstream_l1_bench
     ;;
   *)
-    echo "usage: $0 release|san|tsan|bench" >&2
+    echo "usage: $0 release|san|tsan|hybrid|bench" >&2
     exit 2
     ;;
 esac

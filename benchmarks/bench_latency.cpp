@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "frames.hpp"
 #include "stream_engine.hpp"
 #include "tickstream/stream_client.hpp"
 
@@ -28,25 +29,7 @@ using tickstream::detail::FrameParser;
 using tickstream::detail::ParsedFrame;
 using tickstream::detail::StreamEngine;
 
-const std::string kTick =
-    R"({"type":"tick","symbol":"ES","price":5283.25,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})";
-const std::string kL3 =
-    R"({"type":"l3","symbol":"NQ","contract":"NQZ6","order_id":"7412998336104","action":"new","side":"bid","price":23481.25,"size":3,"priority":110934567812,"seq":0,"ord":1789775234000188,"snap":false,"snap_i":0,"snap_rows":0,"inferred":false,"ts":1753900800,"ns":412903771})";
-
-std::string make_book(int levels) {
-  std::string json = R"({"type":"book","symbol":"ES","bids":[)";
-  for (int i = 0; i < levels; ++i) {
-    if (i) json += ',';
-    json += '[' + std::to_string(5300.0 - i * 0.25) + ',' + std::to_string(10 + i) + ']';
-  }
-  json += R"(],"asks":[)";
-  for (int i = 0; i < levels; ++i) {
-    if (i) json += ',';
-    json += '[' + std::to_string(5300.25 + i * 0.25) + ',' + std::to_string(20 + i) + ']';
-  }
-  json += R"(],"imbalance":0.05,"ts":1749556800})";
-  return json;
-}
+using namespace bench_frames;
 
 struct Stats {
   std::vector<std::uint64_t> samples;
@@ -67,8 +50,10 @@ struct Stats {
   }
 };
 
+constexpr int kWarmup = 2000;
+
 template <typename Fn>
-Stats measure(int iterations, Fn&& fn, int warmup = 2000) {
+Stats measure(int iterations, Fn&& fn, int warmup = kWarmup) {
   for (int i = 0; i < warmup; ++i) fn();
   Stats s;
   s.samples.reserve(static_cast<std::size_t>(iterations));
@@ -105,7 +90,7 @@ bool check(const char* name, const Stats& s, std::uint64_t target_p99, std::uint
 
 int main() {
   std::printf("tickstream-cpp latency histogram benchmark (report only)\n");
-  std::printf("host: linux %s\n\n", "x86-64");
+
 
   // --- parse: bytes -> ParsedFrame, no callback ---------------------------------
   {
@@ -116,8 +101,9 @@ int main() {
     const int n = 300000;
     Stats s = measure(n, [&] {
       parser.parse_message(buf.data(), buf.size(), buf.size() + simdjson::SIMDJSON_PADDING,
-                           [&](ParsedFrame& f) { sink += static_cast<std::uint64_t>(f.kind); }, err);
+                           [&](ParsedFrame& f) { sink += f.kind == FrameKind::Tick; }, err);
     });
+    if (sink != n + kWarmup || !err.empty()) return 1;
     check("parse_tick", s, 5000);
   }
 
@@ -160,6 +146,7 @@ int main() {
     std::string_view msg = kTick;
     const int n = 300000;
     Stats s = measure(n, [&] { engine.on_text(msg); });
+    if (engine.stats().channel_frames[static_cast<int>(tickstream::Channel::Ticks)] != n + kWarmup) return 1;
     check("e2e_tick", s, 20000, 100000, true);
   }
 
@@ -186,7 +173,7 @@ int main() {
     std::string_view msg = book;
     const int n = 100000;
     Stats s = measure(n, [&] { engine.on_text(msg); });
-    (void)levels;
+    if (levels != (n + kWarmup) * 800ULL) return 1;
     check("e2e_book400", s, 20000, 100000, true);
   }
 
@@ -211,7 +198,7 @@ int main() {
     engine.on_opened();
     std::string_view msg = kL3;
     Stats s = measure(300000, [&] { engine.on_text(msg); });
-    (void)p;
+    if (p != 23481.25 || engine.stats().channel_frames[static_cast<int>(tickstream::Channel::L3)] != 300000 + kWarmup) return 1;
     check("e2e_l3", s, 20000, 100000, true);
   }
 

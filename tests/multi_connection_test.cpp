@@ -3,14 +3,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
-#include <cstdio>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -29,96 +31,118 @@ namespace beast = boost::beast;
 namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 
+constexpr std::array<std::string_view, 2> kSymbols{"ES", "NQ"};
+constexpr std::array<double, 2> kPrices{5000.0, 20000.0};
+
 struct RingTick {
-  std::int64_t seq = 0;
-  double price = 0.0;
+  double price;
+  bool symbol_matches;
 };
 
-std::string make_tick(const char* symbol, int /*conn_index*/, int seq) {
-  // price encodes (symbol, seq) for verification
-  const double base = (std::string_view(symbol) == "ES") ? 0.0 : 100000.0;
-  const double price = base + static_cast<double>(seq);
+std::string make_tick(std::size_t symbol_index, int seq) {
+  // Fractional prices also catch truncation during parsing or handoff.
+  const auto symbol = kSymbols[symbol_index];
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-                R"({"type":"tick","symbol":"%s","price":%.1f,"size":1,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
-                symbol, price);
+                R"({"type":"tick","symbol":"%.*s","price":%.2f,"size":1,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
+                static_cast<int>(symbol.size()), symbol.data(), kPrices[symbol_index] + seq * 0.25);
   return std::string(buf);
 }
 
 class MultiServer {
  public:
-  MultiServer(std::vector<std::string> symbols, int msgs_per_conn, int max_conns)
-      : symbols_(std::move(symbols)),
-        msgs_per_conn_(msgs_per_conn),
+  MultiServer(int msgs_per_conn, int max_conns)
+      : msgs_per_conn_(msgs_per_conn),
+        max_conns_(max_conns),
         acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
     port_ = acceptor_.local_endpoint().port();
-    acceptor_thread_ = std::thread([this, max_conns] { run(max_conns); });
+    accept_next(max_conns);
+    acceptor_thread_ = std::thread([this] { ioc_.run(); });
   }
 
   ~MultiServer() {
-    stop_ = true;
-    beast::error_code ec;
-    acceptor_.close(ec);
-    if (acceptor_thread_.joinable()) acceptor_thread_.join();
-    for (auto& t : handlers_) {
-      if (t.joinable()) t.join();
+    {
+      std::lock_guard lock(gate_mu_);
+      stopping_ = true;
     }
+    gate_.notify_all();
+    ioc_.stop();
+    acceptor_thread_.join();
+    // Clients are stopped (or destroyed) before the server, so blocking reads
+    // on accepted sockets have already been released.
+    for (auto& t : handlers_) t.join();
   }
 
   std::uint16_t port() const { return port_; }
 
  private:
-  void run(int max_conns) {
-    for (int i = 0; i < max_conns && !stop_; ++i) {
-      tcp::socket sock(ioc_);
-      beast::error_code ec;
-      acceptor_.accept(sock, ec);
+  void accept_next(int remaining) {
+    acceptor_.async_accept([this, remaining](beast::error_code ec, tcp::socket sock) {
       if (ec) return;
-      auto ws = std::make_shared<websocket::stream<tcp::socket>>(std::move(sock));
-      ws->accept(ec);
-      if (ec) return;
-      const int idx = i;
-      handlers_.emplace_back([this, ws, idx] { serve(*ws, idx); });
-    }
+      handlers_.emplace_back([this, sock = std::move(sock)]() mutable {
+        serve(std::move(sock));
+      });
+      if (remaining > 1) accept_next(remaining - 1);
+    });
   }
 
-  void serve(websocket::stream<tcp::socket>& ws, int idx) {
+  void serve(tcp::socket sock) {
+    websocket::stream<tcp::socket> ws(std::move(sock));
     beast::error_code ec;
+    ws.accept(ec);
+    if (ec) return;
     ws.text(true);
     const std::string welcome =
         R"({"type":"welcome","plan":"test","caps":{"ticks":true},"subscribed":[]})";
     ws.write(asio::buffer(welcome), ec);
     if (ec) return;
-    const char* symbol = symbols_[static_cast<std::size_t>(idx) % symbols_.size()].c_str();
+    beast::flat_buffer buf;
+    ws.read(buf, ec);
+    if (ec) return;
+    const auto request = beast::buffers_to_string(buf.data());
+    std::size_t symbol_index;
+    if (request == R"({"op":"subscribe","channel":"ticks","symbols":["ES"]})") {
+      symbol_index = 0;
+    } else if (request == R"({"op":"subscribe","channel":"ticks","symbols":["NQ"]})") {
+      symbol_index = 1;
+    } else {
+      return;
+    }
+    {
+      // Neither connection can deliver ticks before both subscriptions arrive.
+      std::unique_lock lock(gate_mu_);
+      if (++subscribed_ == max_conns_) gate_.notify_all();
+      gate_.wait(lock, [&] { return stopping_ || subscribed_ == max_conns_; });
+      if (stopping_) return;
+    }
     for (int i = 0; i < msgs_per_conn_; ++i) {
-      const std::string msg = make_tick(symbol, idx, i);
+      const std::string msg = make_tick(symbol_index, i);
       ws.write(asio::buffer(msg), ec);
       if (ec) return;
     }
-    beast::flat_buffer buf;
-    while (!stop_) {
-      buf.clear();
-      ws.read(buf, ec);
-      if (ec) return;
-    }
+    buf.clear();
+    ws.read(buf, ec);  // keep the socket open until its client stops
   }
 
-  std::vector<std::string> symbols_;
-  int msgs_per_conn_ = 0;
+  const int msgs_per_conn_;
+  const int max_conns_;
   asio::io_context ioc_;
   tcp::acceptor acceptor_;
   std::uint16_t port_ = 0;
-  std::atomic<bool> stop_{false};
   std::thread acceptor_thread_;
   std::vector<std::thread> handlers_;
+  std::mutex gate_mu_;
+  std::condition_variable gate_;
+  int subscribed_ = 0;
+  bool stopping_ = false;
 };
 
 }  // namespace
 
 TEST(MultiConnection, TwoThreadsFanIntoSpscRings) {
   constexpr int kMsgsPerConn = 500;
-  constexpr int kConns = 2;
-  MultiServer server({"ES", "NQ"}, kMsgsPerConn, kConns);
+  constexpr auto kConns = kSymbols.size();
+  MultiServer server(kMsgsPerConn, kConns);
 
   tickstream::StreamConfig cfg;
   cfg.api_key = "sk_test_key";
@@ -126,63 +150,98 @@ TEST(MultiConnection, TwoThreadsFanIntoSpscRings) {
   cfg.port = server.port();
   cfg.tls = false;
   cfg.auto_reconnect = false;
-  cfg.ping_interval = std::chrono::milliseconds(60000);
+  cfg.ping_interval = std::chrono::milliseconds(0);
   cfg.liveness_timeout = std::chrono::milliseconds(0);
 
   tickstream::SpscRing<RingTick> rings[kConns] = {tickstream::SpscRing<RingTick>(1024),
                                                   tickstream::SpscRing<RingTick>(1024)};
   std::atomic<int> dropped{0};
 
-  std::vector<std::unique_ptr<tickstream::StreamClient>> clients;
-  for (int c = 0; c < kConns; ++c) {
-    tickstream::StreamHandlers handlers;
-    handlers.on_tick = [&rings, &dropped, c](const tickstream::Tick& t) {
-      RingTick rt{-1, t.price};
-      rt.seq = static_cast<std::int64_t>(t.price);
-      if (!rings[c].try_push(rt)) dropped.fetch_add(1);
-    };
-    clients.push_back(std::make_unique<tickstream::StreamClient>(cfg, std::move(handlers)));
-  }
-
   // One consumer thread drains both rings (single consumer per ring).
-  std::atomic<std::int64_t> consumed{0};
-  std::atomic<bool> consumer_stop{false};
-  std::int64_t expected_seq[kConns] = {0, 0};
-  std::int64_t base[kConns] = {-1, -1};
-  std::atomic<int> order_errors{0};
-  std::thread consumer([&] {
-    while (!consumer_stop.load(std::memory_order_acquire)) {
+  std::atomic<std::size_t> consumed{0};
+  std::array<int, kConns> next{};
+  std::array<int, kConns> data_errors{};
+  std::array<std::thread::id, kConns> io_threads;
+  std::jthread consumer([&](std::stop_token stop) {
+    while (true) {
+      const bool producers_stopped = stop.stop_requested();
       bool got = false;
-      for (int c = 0; c < kConns; ++c) {
+      for (std::size_t c = 0; c < kConns; ++c) {
         RingTick rt;
         if (rings[c].try_pop(rt)) {
           got = true;
-          if (base[c] < 0) base[c] = (rt.seq / 100000) * 100000;
-          const std::int64_t expected = base[c] + expected_seq[c];
-          if (rt.seq != expected) ++order_errors;
-          ++expected_seq[c];
-          consumed.fetch_add(1, std::memory_order_release);
+          if (!rt.symbol_matches || rt.price != kPrices[c] + next[c] * 0.25) ++data_errors[c];
+          ++next[c];
+          consumed.fetch_add(1, std::memory_order_relaxed);
         }
       }
-      if (!got) std::this_thread::yield();
+      if (!got) {
+        if (producers_stopped) return;
+        std::this_thread::yield();
+      }
     }
   });
 
-  for (auto& client : clients) client->start();
+  std::array<std::unique_ptr<tickstream::StreamClient>, kConns> clients;
+  for (std::size_t c = 0; c < kConns; ++c) {
+    tickstream::StreamHandlers handlers;
+    handlers.on_welcome = [&io_threads, c](const tickstream::Welcome&) {
+      io_threads[c] = std::this_thread::get_id();
+    };
+    handlers.on_tick = [&rings, &dropped, c](const tickstream::Tick& t) {
+      if (!rings[c].try_push(RingTick{t.price, t.symbol == kSymbols[c]})) {
+        dropped.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    clients[c] = std::make_unique<tickstream::StreamClient>(cfg, std::move(handlers));
+  }
+  for (std::size_t c = 0; c < kConns; ++c) {
+    clients[c]->start();
+    ASSERT_TRUE(clients[c]->subscribe(tickstream::Channel::Ticks, kSymbols[c]).valid());
+  }
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (consumed.load(std::memory_order_acquire) < kConns * kMsgsPerConn &&
+  while (consumed.load(std::memory_order_relaxed) < kConns * kMsgsPerConn &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  const std::int64_t got = consumed.load();
-  consumer_stop.store(true, std::memory_order_release);
-  consumer.join();
   for (auto& client : clients) client->stop();
+  consumer.request_stop();
+  consumer.join();
 
-  EXPECT_EQ(got, kConns * kMsgsPerConn);
   EXPECT_EQ(dropped.load(), 0);
-  EXPECT_EQ(order_errors.load(), 0);
-  EXPECT_EQ(expected_seq[0], kMsgsPerConn);
-  EXPECT_EQ(expected_seq[1], kMsgsPerConn);
+  EXPECT_NE(io_threads[0], io_threads[1]);
+  for (std::size_t c = 0; c < kConns; ++c) {
+    EXPECT_NE(io_threads[c], std::thread::id{}) << kSymbols[c] << " did not receive welcome";
+    EXPECT_EQ(next[c], kMsgsPerConn) << kSymbols[c];
+    EXPECT_EQ(data_errors[c], 0) << kSymbols[c];
+    EXPECT_EQ(clients[c]->stats().parse_errors, 0u) << kSymbols[c];
+  }
+}
+
+TEST(MultiConnection, ServerStopsWhileWaitingForAnotherClient) {
+  MultiServer server(0, 2);
+  tickstream::StreamConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.host = "127.0.0.1";
+  cfg.port = server.port();
+  cfg.tls = false;
+  cfg.auto_reconnect = false;
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool welcome = false;
+  tickstream::StreamHandlers handlers;
+  handlers.on_welcome = [&](const tickstream::Welcome&) {
+    std::lock_guard lock(mu);
+    welcome = true;
+    cv.notify_one();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return welcome; }));
+  }
+  client.stop();
 }

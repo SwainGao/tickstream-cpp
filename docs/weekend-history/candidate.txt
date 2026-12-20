@@ -1,0 +1,29 @@
+ M CHANGELOG.md
+ M README.md
+ M benchmarks/CMakeLists.txt
+ M benchmarks/bench_latency.cpp
+ M benchmarks/bench_multi_conn.cpp
+ M benchmarks/bench_parse.cpp
+ M docs/PERFORMANCE.md
+ M examples/two_connection_smoke.cpp
+ M include/tickstream/rest_client.hpp
+ M include/tickstream/spsc_ring.hpp
+ M include/tickstream/stream_client.hpp
+ M src/frame_parser.cpp
+ M src/http_transport_curl.cpp
+ M src/rest_client.cpp
+ M src/stream_client.cpp
+ M src/stream_engine.cpp
+ M tests/CMakeLists.txt
+ M tests/curl_transport_test.cpp
+ M tests/multi_connection_test.cpp
+ M tests/parser_test.cpp
+ M tests/rest_client_test.cpp
+ M tests/spsc_ring_test.cpp
+ M tests/stream_client_lifecycle_test.cpp
+ M tests/stream_engine_test.cpp
+ M tools/verify.sh
+?? benchmarks/bench_allocations.cpp
+?? benchmarks/frames.hpp
+?? docs/REVIEW.zh-CN.md
+?? docs/performance-2026-12-20.csv

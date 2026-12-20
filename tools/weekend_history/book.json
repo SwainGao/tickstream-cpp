@@ -1,0 +1,5 @@
+{"symbol":"SI","count":3,"truncated":false,"history_clamped":false,"book":[
+  {"ts":1797606000000000,"side":"bid","level":1,"price":32.105,"size":3,"flag":0},
+  {"ts":1797606000001111,"side":"ask","level":1,"price":32.115,"size":6,"flag":0},
+  {"ts":1797606004999999,"side":"ask","level":2,"price":32.125,"size":2,"flag":1}
+]}
