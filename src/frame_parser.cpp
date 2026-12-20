@@ -1,5 +1,7 @@
 #include "frame_parser.hpp"
 
+#include <charconv>
+#include <cstring>
 #include <span>
 #include <string>
 #include <utility>
@@ -72,27 +74,190 @@ bool for_each_field(object& obj, Fn&& fn) {
   return true;
 }
 
+inline std::uint64_t load_u64(const char* p) {
+  std::uint64_t v;
+  std::memcpy(&v, p, 8);
+  return v;
+}
+
+inline bool is_8digits(std::uint64_t v) {
+  return (((v + 0x4646464646464646ULL) | (v - 0x3030303030303030ULL)) & 0x8080808080808080ULL) == 0;
+}
+
+inline std::uint64_t parse_8digits(std::uint64_t v) {
+  const std::uint64_t mask = 0x000000FF000000FFULL;
+  const std::uint64_t mul1 = 0x000F424000000064ULL;
+  const std::uint64_t mul2 = 0x0000271000000001ULL;
+  v -= 0x3030303030303030ULL;
+  v = (v * 10) + (v >> 8);
+  v = (((v & mask) * mul1) + (((v >> 16) & mask) * mul2)) >> 32;
+  return v;
+}
+
+inline bool is_digit(char c) { return static_cast<unsigned>(c - '0') <= 9u; }
+
+// Consume up to `limit` decimal digits into `value`; stops at the first
+// non-digit. `count` receives the number of digits consumed (capped at limit).
+// Uses an 8-digit SWAR chunk when available, then two-digit pairs.
+inline void consume_digits(const char*& p, const char* e, int limit, std::uint64_t& value, int& count) {
+  count = 0;
+  // Try 8-digit SWAR chunks first (only pays off for long digit runs).
+  while (count + 8 <= limit && p + 8 <= e) {
+    const std::uint64_t v = load_u64(p);
+    if (!is_8digits(v)) break;
+    value = value * 100000000ULL + parse_8digits(v);
+    p += 8;
+    count += 8;
+  }
+  // Two-digit pairs.
+  while (count + 2 <= limit && p + 1 < e && is_digit(p[0]) && is_digit(p[1])) {
+    value = value * 100ULL + static_cast<std::uint64_t>((p[0] - '0') * 10 + (p[1] - '0'));
+    p += 2;
+    count += 2;
+  }
+  // Tail digit.
+  if (count < limit && p < e && is_digit(*p)) {
+    value = value * 10ULL + static_cast<std::uint64_t>(*p - '0');
+    ++p;
+    ++count;
+  }
+}
+
+
+inline bool fast_double(const char*& p, const char* e, double& out) {
+  const char* start = p;
+  bool neg = false;
+  if (p < e && (*p == '-' || *p == '+')) {
+    neg = (*p == '-');
+    ++p;
+  }
+  std::uint64_t mant = 0;
+  int digits = 0;
+  consume_digits(p, e, 18, mant, digits);
+  if (p < e && is_digit(*p)) {
+    p = start;
+    auto res = std::from_chars(p, e, out);
+    if (res.ec != std::errc()) return false;
+    p = res.ptr;
+    return true;
+  }
+  if (digits == 0) return false;
+  int frac_digits = 0;
+  std::uint64_t frac = 0;
+  bool is_float = false;
+  if (p < e && *p == '.') {
+    is_float = true;
+    ++p;
+    consume_digits(p, e, 9, frac, frac_digits);
+    while (p < e && is_digit(*p)) ++p;  // extra precision digits beyond 9
+  }
+  if (p < e && (*p == 'e' || *p == 'E')) {
+    p = start;
+    auto res = std::from_chars(p, e, out);
+    if (res.ec != std::errc()) return false;
+    p = res.ptr;
+    return true;
+  }
+  static constexpr double kPow10[] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
+  double value = static_cast<double>(mant);
+  if (is_float) value += static_cast<double>(frac) / kPow10[frac_digits];
+  out = neg ? -value : value;
+  return true;
+}
+
+bool parse_int_from_chars(const char*& p, const char* e, std::int64_t& out) {
+  const char* start = p;
+  bool neg = false;
+  if (p < e && (*p == '-' || *p == '+')) {
+    neg = (*p == '-');
+    ++p;
+  }
+  std::uint64_t value = 0;
+  int digits = 0;
+  consume_digits(p, e, 18, value, digits);
+  if (p < e && is_digit(*p)) {
+    p = start;
+    auto res = std::from_chars(p, e, out);
+    if (res.ec != std::errc()) return false;
+    p = res.ptr;
+    return true;
+  }
+  if (digits == 0) {
+    p = start;
+    double d = 0;
+    auto res = std::from_chars(p, e, d);
+    if (res.ec != std::errc()) return false;
+    out = static_cast<std::int64_t>(d);
+    p = res.ptr;
+    return true;
+  }
+  if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) {
+    p = start;
+    double d = 0;
+    auto res = std::from_chars(p, e, d);
+    if (res.ec != std::errc()) return false;
+    out = static_cast<std::int64_t>(d);
+    p = res.ptr;
+    return true;
+  }
+  out = neg ? -static_cast<std::int64_t>(value) : static_cast<std::int64_t>(value);
+  return true;
+}
+
+// Fast path for `bids` / `asks`: a JSON array of [price, size] pairs.
+// The on-demand traversal per level costs ~35ns each; slicing the array once
+// and scanning the two numbers with std::from_chars keeps a 400-level book
+// frame in the low microseconds.
 bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
   count = 0;
-  return for_each_element(v, [&](value ev) -> bool {
+  array arr;
+  if (v.get_array().get(arr) != simdjson::SUCCESS) return false;
+  std::string_view raw;
+  if (arr.raw_json().get(raw) != simdjson::SUCCESS) return false;
+
+  const char* p = raw.data();
+  const char* const e = p + raw.size();
+  auto skip_ws = [&] {
+    while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  };
+  skip_ws();
+  if (p >= e || *p != '[') return false;
+  ++p;
+  skip_ws();
+  if (p < e && *p == ']') {
+    ++p;
+    return true;
+  }
+  while (true) {
+    skip_ws();
+    if (p >= e || *p != '[') return false;
+    ++p;
+    skip_ws();
     double price = 0;
+    if (!fast_double(p, e, price)) return false;
+    skip_ws();
+    if (p >= e || *p != ',') return false;
+    ++p;
+    skip_ws();
     std::int64_t size = 0;
-    int idx = 0;
-    bool ok = true;
-    for_each_element(ev, [&](value x) -> bool {
-      if (idx == 0) {
-        ok = get_double(x, price);
-      } else if (idx == 1) {
-        ok = get_i64(x, size);
-      }
-      ++idx;
-      return ok;
-    });
-    if (!ok || idx != 2) return false;
+    if (!parse_int_from_chars(p, e, size)) return false;
+    skip_ws();
+    if (p >= e || *p != ']') return false;
+    ++p;
     out.push_back(Level{price, size});
     ++count;
-    return true;
-  });
+    skip_ws();
+    if (p >= e) return false;
+    if (*p == ',') {
+      ++p;
+      continue;
+    }
+    if (*p == ']') {
+      ++p;
+      return true;
+    }
+    return false;
+  }
 }
 
 bool parse_string_array(value v, std::vector<std::string_view>& out, std::size_t& count) {
@@ -416,6 +581,183 @@ bool parse_object(object& obj, ParsedFrame& out) {
   return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Fast path for large `book` frames.
+//
+// A 400-level-per-side book frame is ~25 KB / ~2400 JSON tokens; simdjson
+// on-demand traversal costs ~25us on it. This scanner reads the frame directly
+// and falls back to the on-demand parser on any unexpected form.
+// ---------------------------------------------------------------------------
+struct JsonScanner {
+  const char* p;
+  const char* e;
+
+  void ws() {
+    while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  }
+  bool peek(char c) {
+    ws();
+    return p < e && *p == c;
+  }
+  bool take(char c) {
+    ws();
+    if (p < e && *p == c) {
+      ++p;
+      return true;
+    }
+    return false;
+  }
+  // Plain string without escapes (the fast-path callers fall back otherwise).
+  bool string(std::string_view& out) {
+    ws();
+    if (p >= e || *p != '"') return false;
+    ++p;
+    const char* start = p;
+    while (p < e && *p != '"') {
+      if (*p == '\\') return false;
+      ++p;
+    }
+    if (p >= e) return false;
+    out = std::string_view(start, static_cast<std::size_t>(p - start));
+    ++p;
+    return true;
+  }
+  bool skip_string() {
+    ws();
+    if (p >= e || *p != '"') return false;
+    ++p;
+    while (p < e) {
+      if (*p == '\\') {
+        p += 2;
+        continue;
+      }
+      if (*p == '"') {
+        ++p;
+        return true;
+      }
+      ++p;
+    }
+    return false;
+  }
+  bool number_double(double& out) {
+    ws();
+    return fast_double(p, e, out);
+  }
+  bool number_int(std::int64_t& out) {
+    ws();
+    return parse_int_from_chars(p, e, out);
+  }
+  bool skip_value() {
+    ws();
+    if (p >= e) return false;
+    char c = *p;
+    if (c == '"') return skip_string();
+    if (c == '{' || c == '[') {
+      char open = c;
+      char close = (c == '{') ? '}' : ']';
+      int depth = 0;
+      while (p < e) {
+        c = *p;
+        if (c == '"') {
+          if (!skip_string()) return false;
+          continue;
+        }
+        if (c == open) ++depth;
+        if (c == close) {
+          --depth;
+          ++p;
+          if (depth == 0) return true;
+          continue;
+        }
+        ++p;
+      }
+      return false;
+    }
+    // number / true / false / null
+    while (p < e && *p != ',' && *p != '}' && *p != ']') ++p;
+    return true;
+  }
+  bool levels_array(std::vector<Level>& levels, std::size_t& count) {
+    count = 0;
+    if (!take('[')) return false;
+    if (take(']')) return true;
+    while (true) {
+      if (!take('[')) return false;
+      double price = 0;
+      if (!number_double(price)) return false;
+      if (!take(',')) return false;
+      std::int64_t size = 0;
+      if (!number_int(size)) return false;
+      if (!take(']')) return false;
+      levels.push_back(Level{price, size});
+      ++count;
+      if (take(',')) continue;
+      return take(']');
+    }
+  }
+};
+
+bool parse_book_fast(const char* data, std::size_t len, ParsedFrame& out) {
+  JsonScanner s{data, data + len};
+  out.clear();
+  if (!s.take('{')) return false;
+
+  std::string_view type, symbol;
+  double imbalance = 0;
+  std::int64_t ts = 0;
+  bool has_bids = false, has_asks = false, has_type = false;
+  std::size_t bids_start = 0, bids_len = 0, asks_start = 0, asks_len = 0;
+
+  if (s.take('}')) return false;
+  while (true) {
+    std::string_view key;
+    if (!s.string(key)) return false;
+    if (!s.take(':')) return false;
+    if (key == "type") {
+      if (!s.string(type)) return false;
+      has_type = true;
+      if (type != "book") return false;
+    } else if (key == "symbol") {
+      if (!s.string(symbol)) return false;
+    } else if (key == "bids") {
+      bids_start = out.levels.size();
+      if (!s.levels_array(out.levels, bids_len)) return false;
+      has_bids = true;
+    } else if (key == "asks") {
+      asks_start = out.levels.size();
+      if (!s.levels_array(out.levels, asks_len)) return false;
+      has_asks = true;
+    } else if (key == "imbalance") {
+      if (!s.number_double(imbalance)) return false;
+    } else if (key == "ts") {
+      if (!s.number_int(ts)) return false;
+    } else {
+      if (!s.skip_value()) return false;
+    }
+    if (s.take(',')) continue;
+    if (s.take('}')) break;
+    return false;
+  }
+  s.ws();
+  if (s.p != s.e) return false;
+  if (!has_type) return false;
+
+  out.kind = FrameKind::Book;
+  out.raw = std::string_view(data, len);
+  out.book.symbol = symbol;
+  if (has_bids && bids_len > 0) {
+    out.book.bids = std::span<const Level>(out.levels.data() + bids_start, bids_len);
+  }
+  if (has_asks && asks_len > 0) {
+    out.book.asks = std::span<const Level>(out.levels.data() + asks_start, asks_len);
+  }
+  out.book.imbalance = imbalance;
+  out.book.ts = ts;
+  out.book.raw = out.raw;
+  return true;
+}
+
 }  // namespace
 
 FrameParser::FrameParser() = default;
@@ -423,6 +765,13 @@ FrameParser::~FrameParser() = default;
 
 bool FrameParser::parse_message(char* data, std::size_t len, std::size_t capacity,
                                 const Sink& sink, std::string& error) {
+  if (len >= 16 && std::memcmp(data, "{\"type\":\"book\"", 14) == 0) {
+    if (parse_book_fast(data, len, frame_)) {
+      sink(frame_);
+      return true;
+    }
+    frame_.clear();
+  }
   document doc;
   if (auto e = parser_.iterate(data, len, capacity).get(doc); e != simdjson::SUCCESS) {
     error = simdjson::error_message(e);

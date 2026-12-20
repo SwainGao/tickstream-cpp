@@ -15,13 +15,20 @@ case "${1:-release}" in
     cmake --build build-san -j
     ctest --test-dir build-san --output-on-failure
     ;;
+  tsan)
+    cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+    cmake --build build-tsan -j
+    ctest --test-dir build-tsan --output-on-failure
+    ;;
   bench)
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j --target tickstream_bench
     ./build/benchmarks/tickstream_bench
     ;;
   *)
-    echo "usage: $0 release|san|bench" >&2
+    echo "usage: $0 release|san|tsan|bench" >&2
     exit 2
     ;;
 esac

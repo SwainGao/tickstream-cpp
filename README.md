@@ -26,8 +26,10 @@ ctest --test-dir build --output-on-failure
 Options: `-DTS_USE_SYSTEM_DEPS=ON` uses system packages, `-DTS_BUILD_TESTS=OFF`,
 `-DTS_BUILD_BENCHMARKS=OFF`.
 
-`tools/verify.sh release|san|bench` runs the build/test, sanitizer or benchmark
-variant.
+`tools/verify.sh release|san|tsan|bench` runs the build/test, sanitizer
+(ASan+UBSan), TSan or benchmark variant. Tests are fully offline: the stream
+transport is exercised against an in-process loopback WebSocket server and the
+REST client against a fake HTTP transport replaying recorded fixtures.
 
 ## Layout
 
@@ -35,5 +37,6 @@ variant.
 - `src/` — implementation and the internal frame parser
 - `tests/` — offline protocol fixture tests
 - `examples/smoke.cpp` — manual live smoke tool (`ts_smoke`)
-- `benchmarks/` — Google Benchmark parse baselines
+- `benchmarks/` — Google Benchmark parse baselines (see `docs/PERFORMANCE.md`)
+- `docs/` — performance notes
 - `ref/` — read-only clones of the official Python/Rust SDKs (not committed)

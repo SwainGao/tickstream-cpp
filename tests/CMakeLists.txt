@@ -12,7 +12,11 @@ target_include_directories(tickstream_rest_client_tests PRIVATE ${CMAKE_SOURCE_D
 target_link_libraries(tickstream_rest_client_tests PRIVATE tickstream simdjson::simdjson GTest::gtest_main)
 target_compile_definitions(tickstream_rest_client_tests PRIVATE TS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
+add_executable(tickstream_integration_tests stream_client_integration_test.cpp)
+target_link_libraries(tickstream_integration_tests PRIVATE tickstream Boost::headers GTest::gtest_main)
+
 include(GoogleTest)
 gtest_discover_tests(tickstream_parser_tests)
 gtest_discover_tests(tickstream_stream_engine_tests)
 gtest_discover_tests(tickstream_rest_client_tests)
+gtest_discover_tests(tickstream_integration_tests)
