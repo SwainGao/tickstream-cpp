@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     const auto st = clients[i]->stats();
     std::printf("conn%d stats frames=%llu ticks=%llu bytes=%llu parse_errors=%llu errors=%d\n", i,
                 static_cast<unsigned long long>(st.frames_received),
-                static_cast<unsigned long long>(st.channel_frames[0]),
+                static_cast<unsigned long long>(st.channel_frames[static_cast<int>(tickstream::Channel::Ticks)]),
                 static_cast<unsigned long long>(st.bytes_received),
                 static_cast<unsigned long long>(st.parse_errors), counters[i].errors.load());
   }

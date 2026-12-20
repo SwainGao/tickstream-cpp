@@ -88,9 +88,8 @@ int main(int argc, char** argv) {
   tickstream::StreamClient client(sc, std::move(handlers));
   client.start();
   std::string sym = symbol;
-  std::string_view views[1] = {sym};
-  auto id_ticks = client.subscribe(tickstream::Channel::Ticks, views);
-  auto id_book = client.subscribe(tickstream::Channel::Book, views);
+  auto id_ticks = client.subscribe(tickstream::Channel::Ticks, std::string_view(sym));
+  auto id_book = client.subscribe(tickstream::Channel::Book, std::string_view(sym));
   std::printf("subscriptions: ticks=%llu book=%llu\n",
               static_cast<unsigned long long>(id_ticks.value()),
               static_cast<unsigned long long>(id_book.value()));
@@ -102,11 +101,14 @@ int main(int argc, char** argv) {
   }
   client.stop();
   const auto stats = client.stats();
-  std::printf("stats frames=%llu bytes=%llu parse_errors=%llu reconnects=%llu warnings=%llu\n",
+  std::printf("stats frames=%llu bytes=%llu parse_errors=%llu reconnects=%llu warnings=%llu "
+              "last_rtt_ns=%lld max_frame_bytes=%llu\n",
               static_cast<unsigned long long>(stats.frames_received),
               static_cast<unsigned long long>(stats.bytes_received),
               static_cast<unsigned long long>(stats.parse_errors),
               static_cast<unsigned long long>(stats.reconnects),
-              static_cast<unsigned long long>(stats.lag_warnings));
+              static_cast<unsigned long long>(stats.lag_warnings),
+              static_cast<long long>(stats.last_rtt_ns),
+              static_cast<unsigned long long>(stats.max_frame_bytes));
   return 0;
 }

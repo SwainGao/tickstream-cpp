@@ -6,13 +6,15 @@ option(TS_BUILD_STREAM "Build the WebSocket streaming client (Boost.Beast + Open
 option(TS_BUILD_REST "Build the REST client (libcurl)" ON)
 option(TS_BUILD_TESTS "Build tickstream tests" ON)
 option(TS_BUILD_BENCHMARKS "Build tickstream benchmarks" ON)
-option(TS_BUILD_EXAMPLES "Build the manual smoke tool" ON)
+option(TS_BUILD_EXAMPLES "Build the manual smoke tools" ON)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+if(PROJECT_IS_TOP_LEVEL)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+  endif()
 endif()
 
 include(cmake/Dependencies.cmake)
@@ -23,39 +25,27 @@ set(TS_SOURCES
 )
 set(TS_DEPS)
 
-# Wrapper IMPORTED targets for the install interface: install(EXPORT) refuses to
-# export FetchContent subproject targets, and the consumer's package config
-# re-creates these wrappers after find_dependency() calls.
-function(ts_add_dep dep_target wrapper_name)
-  add_library(${wrapper_name} INTERFACE IMPORTED)
-  set_target_properties(${wrapper_name} PROPERTIES INTERFACE_LINK_LIBRARIES ${dep_target})
-  list(APPEND TS_DEPS $<BUILD_INTERFACE:${dep_target}> $<INSTALL_INTERFACE:${wrapper_name}>)
-  set(TS_DEPS "${TS_DEPS}" PARENT_SCOPE)
-endfunction()
-
 if(TS_USE_SYSTEM_DEPS)
-  find_package(simdjson CONFIG REQUIRED)
-  ts_add_dep(simdjson::simdjson tickstream_dep_simdjson)
+  # Already located by cmake/Dependencies.cmake.
+  list(APPEND TS_DEPS simdjson::simdjson)
 endif()
 
 if(TS_BUILD_STREAM OR TS_BUILD_REST)
   find_package(Threads REQUIRED)
-  ts_add_dep(Threads::Threads tickstream_dep_threads)
+  list(APPEND TS_DEPS Threads::Threads)
 endif()
 
 if(TS_BUILD_STREAM)
   list(APPEND TS_SOURCES src/stream_engine.cpp src/stream_client.cpp)
   find_package(Boost 1.81 REQUIRED)
   find_package(OpenSSL REQUIRED)
-  ts_add_dep(Boost::headers tickstream_dep_boost)
-  ts_add_dep(OpenSSL::SSL tickstream_dep_openssl_ssl)
-  ts_add_dep(OpenSSL::Crypto tickstream_dep_openssl_crypto)
+  list(APPEND TS_DEPS Boost::headers OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 if(TS_BUILD_REST)
   list(APPEND TS_SOURCES src/rest_client.cpp src/http_transport_curl.cpp)
   find_package(CURL REQUIRED)
-  ts_add_dep(CURL::libcurl tickstream_dep_curl)
+  list(APPEND TS_DEPS CURL::libcurl)
 endif()
 
 if(TS_USE_SYSTEM_DEPS)
@@ -64,7 +54,11 @@ else()
   # Compile the simdjson amalgamated source into libtickstream so installed
   # consumers need no separate simdjson package. Internal TUs still use the
   # modular headers for fast compilation.
-  list(APPEND TS_SOURCES ${simdjson_SOURCE_DIR}/singleheader/simdjson.cpp)
+  set(TS_SIMDJSON_CPP ${simdjson_SOURCE_DIR}/singleheader/simdjson.cpp)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(${TS_SIMDJSON_CPP} PROPERTIES COMPILE_OPTIONS "-w")
+  endif()
+  list(APPEND TS_SOURCES ${TS_SIMDJSON_CPP})
   set(TS_SIMDJSON_INCLUDE_DIRS ${simdjson_SOURCE_DIR}/include)
 endif()
 
@@ -77,24 +71,38 @@ target_include_directories(tickstream
     $<INSTALL_INTERFACE:include>
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${TS_SIMDJSON_INCLUDE_DIRS}
 )
+if(TS_SIMDJSON_INCLUDE_DIRS)
+  target_include_directories(tickstream SYSTEM PRIVATE ${TS_SIMDJSON_INCLUDE_DIRS})
+endif()
 target_compile_features(tickstream PUBLIC cxx_std_20)
 target_link_libraries(tickstream PRIVATE ${TS_DEPS})
-target_compile_definitions(tickstream PUBLIC
-  TS_HAS_STREAM=$<BOOL:${TS_BUILD_STREAM}>
-  TS_HAS_REST=$<BOOL:${TS_BUILD_REST}>)
+target_compile_definitions(tickstream
+  PUBLIC
+    TS_HAS_STREAM=$<BOOL:${TS_BUILD_STREAM}>
+    TS_HAS_REST=$<BOOL:${TS_BUILD_REST}>
+  PRIVATE
+    TS_VERSION_STRING="${PROJECT_VERSION}"
+)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(tickstream PRIVATE -Wall -Wextra -Wpedantic)
+elseif(MSVC)
+  target_compile_options(tickstream PRIVATE /W4)
 endif()
 
 if(TS_BUILD_EXAMPLES AND TS_BUILD_STREAM AND TS_BUILD_REST)
   add_executable(ts_smoke examples/smoke.cpp)
   target_link_libraries(ts_smoke PRIVATE tickstream::tickstream)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ts_smoke PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
 endif()
 if(TS_BUILD_EXAMPLES AND TS_BUILD_STREAM)
   add_executable(ts_two_conn_smoke examples/two_connection_smoke.cpp)
   target_link_libraries(ts_two_conn_smoke PRIVATE tickstream::tickstream)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ts_two_conn_smoke PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
 endif()
 
 if(TS_BUILD_TESTS)
@@ -126,7 +134,7 @@ configure_package_config_file(
 write_basic_package_version_file(
   ${CMAKE_CURRENT_BINARY_DIR}/tickstreamConfigVersion.cmake
   VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMajorVersion)
+  COMPATIBILITY SameMinorVersion)
 install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/tickstreamConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/tickstreamConfigVersion.cmake

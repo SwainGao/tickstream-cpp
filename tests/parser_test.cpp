@@ -560,10 +560,239 @@ TEST(Parser, LargeBookFrame) {
         EXPECT_EQ(f.kind, FrameKind::Book);
         ASSERT_EQ(f.book.bids.size(), 400u);
         ASSERT_EQ(f.book.asks.size(), 400u);
-        EXPECT_DOUBLE_EQ(f.book.bids[399].price, 5300.0 - 399 * 0.25);
+        EXPECT_EQ(f.book.bids[399].price, 5300.0 - 399 * 0.25);
         EXPECT_EQ(f.book.bids[399].size, 10 + 399);
-        EXPECT_DOUBLE_EQ(f.book.asks[0].price, 5300.25);
+        EXPECT_EQ(f.book.asks[0].price, 5300.25);
       },
       err))
       << err;
+}
+
+TEST(Parser, ExactPriceParitySweep) {
+  // Bit-exact IEEE-754 parity between fast-path book scanner and strtod/std::from_chars.
+  const char* price_strs[] = {
+      "0",      "0.0",       "100",    "100.1",  "100.25",   "1.14",        "1.70",
+      "1.19",   "7372.75",   "-12.35", "-0.05",  "2.12345678", "0.00000005", "12345678",
+      "99.99",  "1.0000001", "1234567.89012345",
+  };
+  std::string json = R"({"type":"book","symbol":"6E","bids":[)";
+  for (std::size_t i = 0; i < std::size(price_strs); ++i) {
+    if (i) json += ',';
+    json += '[';
+    json += price_strs[i];
+    json += ",10]";
+  }
+  json += R"(],"asks":[[1.15,10000000]],"imbalance":0.14,"ts":1749556800,"tsu":1749556800412000})";
+  simdjson::padded_string buf(json);
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](const ParsedFrame& f) {
+        ASSERT_EQ(f.kind, FrameKind::Book);
+        ASSERT_EQ(f.book.bids.size(), std::size(price_strs));
+        for (std::size_t i = 0; i < std::size(price_strs); ++i) {
+          const double expected = std::strtod(price_strs[i], nullptr);
+          EXPECT_EQ(f.book.bids[i].price, expected) << "index=" << i << " str=" << price_strs[i];
+        }
+        EXPECT_EQ(f.book.asks[0].price, std::strtod("1.15", nullptr));
+        // 8-digit integer size (regression test for kInvPow10[8] OOB read).
+        EXPECT_EQ(f.book.asks[0].size, 10000000);
+        EXPECT_EQ(f.book.imbalance, std::strtod("0.14", nullptr));
+        EXPECT_EQ(f.book.tsu, 1749556800412000LL);
+      },
+      err))
+      << err;
+}
+
+TEST(Parser, EightDigitIntAndFallbacks) {
+  // 8-digit integer, 19-digit integer, >8 fractional digits, exponent, escaped string.
+  const std::string json =
+      R"({"type":"book","symbol":"ES","bids":[[100.123456789,12345678],[1.5e2,99999999]],"asks":[[1e-4,1]],"imbalance":0,"ts":12345678})";
+  simdjson::padded_string buf(json);
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](const ParsedFrame& f) {
+        ASSERT_EQ(f.kind, FrameKind::Book);
+        ASSERT_EQ(f.book.bids.size(), 2u);
+        EXPECT_EQ(f.book.bids[0].price, std::strtod("100.123456789", nullptr));
+        EXPECT_EQ(f.book.bids[0].size, 12345678);
+        EXPECT_EQ(f.book.bids[1].price, 150.0);
+        EXPECT_EQ(f.book.bids[1].size, 99999999);
+        EXPECT_EQ(f.book.asks[0].price, std::strtod("1e-4", nullptr));
+        EXPECT_EQ(f.book.ts, 12345678);
+      },
+      err))
+      << err;
+}
+
+TEST(Parser, DirtyPaddingNoOverread) {
+  const std::string json =
+      R"({"type":"book","symbol":"ES","bids":[[100.14,1234]],"asks":[[100.15,5678]],"imbalance":0.1,"ts":1749556800})";
+  std::string buf = json;
+  buf.append(simdjson::SIMDJSON_PADDING, '9');  // intentionally dirty non-zero padding
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      buf.data(), json.size(), buf.size(),
+      [&](const ParsedFrame& f) {
+        ASSERT_EQ(f.kind, FrameKind::Book);
+        EXPECT_EQ(f.book.bids[0].price, std::strtod("100.14", nullptr));
+        EXPECT_EQ(f.book.bids[0].size, 1234);
+        EXPECT_EQ(f.book.asks[0].size, 5678);
+        EXPECT_EQ(f.book.ts, 1749556800);
+      },
+      err))
+      << err;
+}
+
+TEST(Parser, InvalidJsonNumbersRejected) {
+  const char* bad[] = {
+      R"({"type":"book","symbol":"ES","bids":[[+10,1]],"asks":[],"ts":1})",
+      R"({"type":"book","symbol":"ES","bids":[[10.,1]],"asks":[],"ts":1})",
+      R"({"type":"book","symbol":"ES","bids":[[01,1]],"asks":[],"ts":1})",
+      R"({"type":"tick","symbol":"ES","price":nan,"size":1,"side":"buy","ts":1})",
+      R"({"type":"tick","symbol":"ES","price":inf,"size":1,"side":"buy","ts":1})",
+  };
+  FrameParser parser;
+  for (const char* s : bad) {
+    simdjson::padded_string buf{std::string_view{s}};
+    std::string err;
+    EXPECT_FALSE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf), [](const ParsedFrame&) {},
+        err))
+        << s;
+  }
+}
+
+TEST(Parser, JsonNullToleratedInOptionChainAndFrames) {
+  const std::string chain =
+      R"({"type":"option_chain","symbol":"SPY","count":1,"options":[{"strike":500,"right":"C","expiry":"2026-12-18","bid":null,"ask":2.5,"iv":null,"delta":0.45}]})";
+  simdjson::padded_string buf(chain);
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](const ParsedFrame& f) {
+        ASSERT_EQ(f.kind, FrameKind::OptionChain);
+        ASSERT_EQ(f.chain.rows.size(), 1u);
+        EXPECT_FALSE(f.chain.rows[0].bid.has_value());
+        ASSERT_TRUE(f.chain.rows[0].ask.has_value());
+        EXPECT_EQ(*f.chain.rows[0].ask, 2.5);
+        EXPECT_FALSE(f.chain.rows[0].iv.has_value());
+        ASSERT_TRUE(f.chain.rows[0].delta.has_value());
+      },
+      err))
+      << err;
+
+  const std::string tick =
+      R"({"type":"tick","symbol":"ES","price":5200.14,"size":2,"side":null,"exch":null,"ts":1,"tsu":2})";
+  simdjson::padded_string tbuf(tick);
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(tbuf.data()), tbuf.size(), capacity_of(tbuf),
+      [&](const ParsedFrame& f) {
+        ASSERT_EQ(f.kind, FrameKind::Tick);
+        EXPECT_EQ(f.tick.price, std::strtod("5200.14", nullptr));
+        EXPECT_EQ(f.tick.side, Side::Unknown);
+      },
+      err))
+      << err;
+}
+
+TEST(Parser, FlatWarningDroppedUnknownEnumsAndPingId) {
+  FrameParser parser;
+  std::string err;
+  {
+    const std::string w = R"({"type":"warning","code":"ticks_lagged","dropped":77})";
+    simdjson::padded_string buf(w);
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          ASSERT_EQ(f.kind, FrameKind::Warning);
+          EXPECT_EQ(f.warning.code, "ticks_lagged");
+          EXPECT_EQ(f.warning.dropped, 77);
+        },
+        err));
+  }
+  {
+    const std::string l3 =
+        R"({"type":"l3","symbol":"ES","action":"cancel","side":"X","price":100.1,"size":1,"ts":1,"ns":2})";
+    simdjson::padded_string buf(l3);
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          ASSERT_EQ(f.kind, FrameKind::L3);
+          EXPECT_EQ(f.l3.action, L3Action::Unknown);
+          EXPECT_EQ(f.l3.side, BookSide::Unknown);
+        },
+        err));
+  }
+  {
+    const std::string ping = R"({"type":"ping","id":123})";
+    simdjson::padded_string buf(ping);
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          ASSERT_EQ(f.kind, FrameKind::Ping);
+          EXPECT_TRUE(f.has_ping_id);
+          EXPECT_EQ(f.ping_id, 123u);
+        },
+        err));
+  }
+  {
+    const std::string welcome =
+        R"({"type":"welcome","plan":"realtime","capabilities":["ticks","book"],"subscribed":["ES"]})";
+    simdjson::padded_string buf(welcome);
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          ASSERT_EQ(f.kind, FrameKind::Welcome);
+          ASSERT_EQ(f.welcome.capabilities.size(), 2u);
+          EXPECT_EQ(f.welcome.capabilities[0], "ticks");
+          EXPECT_EQ(f.welcome.capabilities[1], "book");
+        },
+        err));
+  }
+}
+
+TEST(Parser, FastPathTickBboL3Parity) {
+  const std::string compact =
+      R"({"type":"tick","symbol":"ES","price":5283.14,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})";
+  const std::string pretty =
+      R"({ "type": "tick", "symbol": "ES", "price": 5283.14, "size": 3, "side": "buy", "exch": "CME", "ts": 1749556800, "tsu": 1749556800412000 })";
+  FrameParser parser;
+  std::string err;
+  tickstream::Tick a, b;
+  simdjson::padded_string cbuf(compact), pbuf(pretty);
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(cbuf.data()), cbuf.size(), capacity_of(cbuf),
+      [&](const ParsedFrame& f) { a = f.tick; }, err));
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(pbuf.data()), pbuf.size(), capacity_of(pbuf),
+      [&](const ParsedFrame& f) { b = f.tick; }, err));
+  EXPECT_EQ(a.price, b.price);
+  EXPECT_EQ(a.size, b.size);
+  EXPECT_EQ(a.side, b.side);
+  EXPECT_EQ(a.ts, b.ts);
+  EXPECT_EQ(a.tsu, b.tsu);
+}
+
+TEST(Parser, EarlyStopBatchReturnsTrue) {
+  const std::string batch =
+      R"([{"type":"tick","symbol":"ES","price":1,"size":1,"side":"buy","ts":1},{"type":"tick","symbol":"NQ","price":2,"size":2,"side":"sell","ts":2}])";
+  simdjson::padded_string buf(batch);
+  FrameParser parser;
+  std::string err;
+  int seen = 0;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](ParsedFrame&) -> bool {
+        ++seen;
+        return false;  // stop early after first frame
+      },
+      err))
+      << err;
+  EXPECT_EQ(seen, 1);
 }

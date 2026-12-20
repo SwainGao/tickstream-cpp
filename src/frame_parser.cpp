@@ -1,13 +1,18 @@
 #include "frame_parser.hpp"
 
+#include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
 
 namespace tickstream::detail {
 namespace {
+
+static_assert(std::endian::native == std::endian::little, "tickstream SWAR requires little-endian");
 
 using simdjson::ondemand::array;
 using simdjson::ondemand::document;
@@ -16,6 +21,16 @@ using simdjson::ondemand::json_type;
 using simdjson::ondemand::object;
 using simdjson::ondemand::value;
 
+// ---------------------------------------------------------------------------
+// simdjson on-demand helpers
+// ---------------------------------------------------------------------------
+
+inline bool consume_null(value& v) {
+  bool is_null = false;
+  if (v.is_null().get(is_null) == simdjson::SUCCESS && is_null) return true;
+  return false;
+}
+
 inline bool get_double(value v, double& out) {
   double d = 0;
   if (v.get_double().get(d) != simdjson::SUCCESS) return false;
@@ -23,28 +38,56 @@ inline bool get_double(value v, double& out) {
   return true;
 }
 
-inline bool get_i64(value v, std::int64_t& out) {
-  std::int64_t x = 0;
-  if (v.get_int64().get(x) != simdjson::SUCCESS) return false;
-  out = x;
+inline bool get_opt_double(value v, double& out) {
+  if (consume_null(v)) return true;
+  return get_double(v, out);
+}
+
+inline bool double_to_i64_safe(double d, std::int64_t& out) noexcept {
+  if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+    return false;
+  }
+  out = static_cast<std::int64_t>(d);
   return true;
 }
 
-inline bool get_u64(value v, std::uint64_t& out) {
+inline bool get_i64(value v, std::int64_t& out) {
+  std::int64_t x = 0;
+  if (v.get_int64().get(x) == simdjson::SUCCESS) {
+    out = x;
+    return true;
+  }
+  // Tolerate integer-valued JSON floats (e.g. 3.0) when safely representable.
+  double d = 0;
+  if (v.get_double().get(d) == simdjson::SUCCESS && std::trunc(d) == d) {
+    return double_to_i64_safe(d, out);
+  }
+  return false;
+}
+
+inline bool get_opt_i64(value v, std::int64_t& out) {
+  if (consume_null(v)) return true;
+  return get_i64(v, out);
+}
+
+inline bool get_opt_u64(value v, std::uint64_t& out) {
+  if (consume_null(v)) return true;
   std::uint64_t x = 0;
   if (v.get_uint64().get(x) != simdjson::SUCCESS) return false;
   out = x;
   return true;
 }
 
-inline bool get_bool(value v, bool& out) {
+inline bool get_opt_bool(value v, bool& out) {
+  if (consume_null(v)) return true;
   bool b = false;
   if (v.get_bool().get(b) != simdjson::SUCCESS) return false;
   out = b;
   return true;
 }
 
-inline bool get_sv(value v, std::string_view& out) {
+inline bool get_opt_sv(value v, std::string_view& out) {
+  if (consume_null(v)) return true;
   std::string_view s;
   if (v.get_string().get(s) != simdjson::SUCCESS) return false;
   out = s;
@@ -74,33 +117,27 @@ bool for_each_field(object& obj, Fn&& fn) {
   return true;
 }
 
-inline std::uint64_t load_u64(const char* p) {
+// ---------------------------------------------------------------------------
+// SWAR exact number scanners (zero UB, 0-ULP Clinger parity with strtod)
+// ---------------------------------------------------------------------------
+
+inline std::uint64_t load_u64(const char* p) noexcept {
   std::uint64_t v;
   std::memcpy(&v, p, 8);
   return v;
 }
 
-inline bool is_8digits(std::uint64_t v) {
-  return (((v + 0x4646464646464646ULL) | (v - 0x3030303030303030ULL)) & 0x8080808080808080ULL) == 0;
+inline bool is_digit(char c) noexcept { return static_cast<unsigned>(c - '0') <= 9u; }
+
+// Exact non-ASCII-safe SWAR non-digit mask: bit 7 is set for every byte NOT in
+// ['0'..'9']. Zero cross-byte carry for all 256 byte values (max lo+0x76 = 0xF5).
+inline std::uint64_t nondigit_mask(std::uint64_t v) noexcept {
+  const std::uint64_t hi = v & 0x8080808080808080ULL;
+  const std::uint64_t lo = v & 0x7F7F7F7F7F7F7F7FULL;
+  return (((lo ^ 0x3030303030303030ULL) + 0x7676767676767676ULL) | hi) & 0x8080808080808080ULL;
 }
 
-inline std::uint32_t load_u32(const char* p) {
-  std::uint32_t v;
-  std::memcpy(&v, p, 4);
-  return v;
-}
-
-inline bool is_4digits(std::uint32_t v) {
-  return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0;
-}
-
-inline std::uint32_t parse_4digits(std::uint32_t v) {
-  v -= 0x30303030u;
-  return ((v & 0xFFu) * 1000u) + (((v >> 8) & 0xFFu) * 100u) +
-         (((v >> 16) & 0xFFu) * 10u) + ((v >> 24) & 0xFFu);
-}
-
-inline std::uint64_t parse_8digits(std::uint64_t v) {
+inline std::uint64_t parse_8digits(std::uint64_t v) noexcept {
   const std::uint64_t mask = 0x000000FF000000FFULL;
   const std::uint64_t mul1 = 0x000F424000000064ULL;
   const std::uint64_t mul2 = 0x0000271000000001ULL;
@@ -110,184 +147,54 @@ inline std::uint64_t parse_8digits(std::uint64_t v) {
   return v;
 }
 
-inline bool is_digit(char c) { return static_cast<unsigned>(c - '0') <= 9u; }
-
-// Consume up to `limit` decimal digits into `value`; stops at the first
-// non-digit. `count` receives the number of digits consumed (capped at limit).
-// Uses an 8-digit SWAR chunk when available, then two-digit pairs.
-inline void consume_digits(const char*& p, const char* e, int limit, std::uint64_t& value, int& count) {
-  count = 0;
-  // Try 8-digit SWAR chunks first (only pays off for long digit runs).
-  while (count + 8 <= limit && p + 8 <= e && is_digit(p[7])) {
-    const std::uint64_t v = load_u64(p);
-    if (!is_8digits(v)) break;
-    value = value * 100000000ULL + parse_8digits(v);
-    p += 8;
-    count += 8;
-  }
-  // Two-digit pairs.
-  while (count + 2 <= limit && p + 1 < e && is_digit(p[0]) && is_digit(p[1])) {
-    value = value * 100ULL + static_cast<std::uint64_t>((p[0] - '0') * 10 + (p[1] - '0'));
-    p += 2;
-    count += 2;
-  }
-  // Tail digit.
-  if (count < limit && p < e && is_digit(*p)) {
-    value = value * 10ULL + static_cast<std::uint64_t>(*p - '0');
-    ++p;
-    ++count;
-  }
+// Left-pads with ASCII '0' so the k leading digit bytes (1 <= k <= 8) sit in
+// the high bytes and parse_8digits returns their exact integer value.
+inline std::uint64_t parse_k_digits(std::uint64_t v, int k) noexcept {
+  if (k == 8) return parse_8digits(v);
+  const unsigned shift = static_cast<unsigned>(8 - k) * 8u;
+  const std::uint64_t mask = (1ULL << shift) - 1ULL;
+  const std::uint64_t padded = (v << shift) | (0x3030303030303030ULL & mask);
+  return parse_8digits(padded);
 }
 
+static constexpr std::uint64_t kIntPow10[9] = {
+    1ULL,      10ULL,      100ULL,      1000ULL,      10000ULL,
+    100000ULL, 1000000ULL, 10000000ULL, 100000000ULL,
+};
 
-inline std::uint64_t nondigit_mask(std::uint64_t v) {
-  return ((v ^ 0x3030303030303030ULL) + 0x7676767676767676ULL) & 0x8080808080808080ULL;
-}
+static constexpr double kPow10[9] = {
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8,
+};
 
-inline std::uint64_t pad_digits_tail(std::uint64_t v, int k) {
-  const std::uint64_t keep = (k >= 8) ? ~0ULL : ((1ULL << (k * 8)) - 1ULL);
-  return (v & keep) | (0x3030303030303030ULL & ~keep);
-}
-
-inline bool slow_double(const char*& p, const char* e, double& out) {
+inline bool parse_int_slow(const char*& p, const char* e, std::int64_t& out) noexcept {
   const char* start = p;
+  if (p >= e) return false;
+  if (*p == '+') return false;  // RFC 8259 forbids leading '+'
   bool neg = false;
-  if (p < e && (*p == '-' || *p == '+')) {
-    neg = (*p == '-');
+  if (*p == '-') {
+    neg = true;
     ++p;
+    if (p >= e) return false;
   }
-  std::uint64_t mant = 0;
-  int digits = 0;
-  consume_digits(p, e, 18, mant, digits);
-  if (p < e && is_digit(*p)) {
-    p = start;
-    auto res = std::from_chars(p, e, out);
-    if (res.ec != std::errc()) return false;
-    p = res.ptr;
-    return true;
-  }
-  if (digits == 0) return false;
-  int frac_digits = 0;
-  std::uint64_t frac = 0;
-  bool is_float = false;
-  if (p < e && *p == '.') {
-    is_float = true;
-    ++p;
-    consume_digits(p, e, 9, frac, frac_digits);
-    while (p < e && is_digit(*p)) ++p;
-  }
-  if (p < e && (*p == 'e' || *p == 'E')) {
-    p = start;
-    auto res = std::from_chars(p, e, out);
-    if (res.ec != std::errc()) return false;
-    p = res.ptr;
-    return true;
-  }
-  static constexpr double kInvPow10[] = {1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9};
-  double value = static_cast<double>(mant);
-  if (is_float) value += static_cast<double>(frac) * kInvPow10[frac_digits];
-  out = neg ? -value : value;
-  return true;
-}
+  if (!is_digit(*p)) return false;
+  // RFC 8259 forbids leading zero before another digit (e.g. 01, -00).
+  if (*p == '0' && p + 1 < e && is_digit(p[1])) return false;
 
-// Branch-lean scanner: reads up to 8 digit bytes at once via a SWAR digit mask.
-inline bool fast_double(const char*& p, const char* e, double& out) {
-  const char* start = p;
-  bool neg = false;
-  if (p < e && (*p == '-' || *p == '+')) {
-    neg = (*p == '-');
-    ++p;
-  }
-  if (p + 8 > e) {
-    p = start;
-    return slow_double(p, e, out);
-  }
-  static constexpr double kPow10[] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
-  static constexpr double kInvPow10_8[] = {1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1};
-
-  double value = 0.0;
-  int digits = 0;
-  for (;;) {
-    if (p + 8 > e) {
-      p = start;
-      return slow_double(p, e, out);
-    }
-    const std::uint64_t v = load_u64(p);
-    const std::uint64_t m = nondigit_mask(v);
-    const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
-    if (k == 0) break;
-    if (k == 8) {
-      value = value * 1e8 + static_cast<double>(parse_8digits(v));
-      digits += 8;
-      p += 8;
-      continue;
-    }
-    const double padded_value = static_cast<double>(parse_8digits(pad_digits_tail(v, k)));
-    value = value * kPow10[k] + padded_value * kInvPow10_8[k];
-    digits += k;
-    p += k;
-    break;
-  }
-  if (digits == 0) {
-    p = start;
-    return slow_double(p, e, out);
-  }
-  if (p < e && *p == '.') {
-    ++p;
-    if (p + 8 <= e) {
-      const std::uint64_t v = load_u64(p);
-      const std::uint64_t m = nondigit_mask(v);
-      const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
-      if (k > 0) {
-        // padding the tail gives F * 10^(8-k); F * 10^-k == padded * 10^-8
-        value += static_cast<double>(parse_8digits(pad_digits_tail(v, k))) * 1e-8;
-        p += k;
-        while (p < e && is_digit(*p)) ++p;
-      }
-    } else {
-      double tail = 0.0;
-      int frac_digits = 0;
-      while (p < e && is_digit(*p)) {
-        if (frac_digits < 9) tail = tail * 10.0 + static_cast<double>(*p - '0');
-        ++frac_digits;
-        ++p;
-      }
-      static constexpr double kInv[] = {1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9};
-      value += tail * kInv[frac_digits < 9 ? frac_digits : 9];
-    }
-  }
-  if (p < e && (*p == 'e' || *p == 'E')) {
-    p = start;
-    return slow_double(p, e, out);
-  }
-  out = neg ? -value : value;
-  return true;
-}
-
-bool parse_int_slow(const char*& p, const char* e, std::int64_t& out) {
-  const char* start = p;
-  bool neg = false;
-  if (p < e && (*p == '-' || *p == '+')) {
-    neg = (*p == '-');
-    ++p;
-  }
   std::uint64_t value = 0;
   int digits = 0;
-  consume_digits(p, e, 18, value, digits);
-  if (p < e && is_digit(*p)) {
+  while (p < e && is_digit(*p)) {
+    if (digits < 18) {
+      value = value * 10ULL + static_cast<std::uint64_t>(*p - '0');
+    }
+    ++digits;
+    ++p;
+  }
+  if (digits > 18) {
     p = start;
     auto res = std::from_chars(p, e, out);
     if (res.ec != std::errc()) return false;
     p = res.ptr;
-    return true;
-  }
-  if (digits == 0) {
-    p = start;
-    double d = 0;
-    auto res = std::from_chars(p, e, d);
-    if (res.ec != std::errc()) return false;
-    out = static_cast<std::int64_t>(d);
-    p = res.ptr;
+    if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) return false;
     return true;
   }
   if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) {
@@ -295,19 +202,222 @@ bool parse_int_slow(const char*& p, const char* e, std::int64_t& out) {
     double d = 0;
     auto res = std::from_chars(p, e, d);
     if (res.ec != std::errc()) return false;
-    out = static_cast<std::int64_t>(d);
+    if (!double_to_i64_safe(d, out) || std::trunc(d) != d) return false;
     p = res.ptr;
     return true;
+  }
+  if (neg) {
+    if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL) {
+      return false;
+    }
+    out = (value == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL)
+              ? std::numeric_limits<std::int64_t>::min()
+              : -static_cast<std::int64_t>(value);
+  } else {
+    if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<std::int64_t>(value);
+  }
+  return true;
+}
+
+// Fast exact integer scanner handling up to 16 digits via 2x 8-digit SWAR chunks.
+// Never reads past `e`. Zero lookup-table OOB, zero floating-point conversion.
+inline bool parse_int_exact(const char*& p, const char* e, std::int64_t& out) noexcept {
+  const char* start = p;
+  if (p >= e) return false;
+  bool neg = false;
+  if (*p == '-') {
+    neg = true;
+    ++p;
+    if (p >= e) return false;
+  } else if (*p == '+') {
+    return false;
+  }
+  if (p + 8 > e) {
+    p = start;
+    return parse_int_slow(p, e, out);
+  }
+  const std::uint64_t v1 = load_u64(p);
+  const std::uint64_t m1 = nondigit_mask(v1);
+  const int k1 = m1 ? (std::countr_zero(m1) >> 3) : 8;
+  if (k1 == 0) return false;
+  if (k1 > 1 && *p == '0') return false;  // leading zero (e.g. 01)
+  std::uint64_t value = parse_k_digits(v1, k1);
+  p += k1;
+
+  if (k1 == 8 && p < e && is_digit(*p)) {
+    if (p + 8 <= e) {
+      const std::uint64_t v2 = load_u64(p);
+      const std::uint64_t m2 = nondigit_mask(v2);
+      const int k2 = m2 ? (std::countr_zero(m2) >> 3) : 8;
+      value = value * kIntPow10[k2] + parse_k_digits(v2, k2);
+      p += k2;
+    } else {
+      int k2 = 0;
+      while (p < e && is_digit(*p)) {
+        value = value * 10ULL + static_cast<std::uint64_t>(*p - '0');
+        ++p;
+        ++k2;
+      }
+      (void)k2;
+    }
+    if (p < e && is_digit(*p)) {
+      p = start;
+      return parse_int_slow(p, e, out);
+    }
+  }
+
+  if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) {
+    p = start;
+    return parse_int_slow(p, e, out);
   }
   out = neg ? -static_cast<std::int64_t>(value) : static_cast<std::int64_t>(value);
   return true;
 }
 
-// Fast path for `bids` / `asks`: a JSON array of [price, size] pairs.
-// The on-demand traversal per level costs ~35ns each; slicing the array once
-// and scanning the two numbers with std::from_chars keeps a 400-level book
-// frame in the low microseconds.
-inline bool parse_int_fast(const char*& p, const char* e, std::int64_t& out);
+// Bit-exact 0-ULP Clinger double scanner.
+// For <=15 total digits and <=8 fractional digits, both `mant` (< 10^15 < 2^53)
+// and `10^frac_digits` are exact in IEEE-754 double, so a single division yields
+// the exact correctly-rounded binary64 value matching strtod/from_chars/simdjson.
+// Never reads past `e`.
+inline bool parse_double_exact(const char*& p, const char* e, double& out) noexcept {
+  const char* start = p;
+  if (p >= e) return false;
+  bool neg = false;
+  if (*p == '-') {
+    neg = true;
+    ++p;
+    if (p >= e) return false;
+  } else if (*p == '+') {
+    return false;
+  }
+
+  std::uint64_t mant = 0;
+  int int_digits = 0;
+  if (p + 8 <= e) {
+    const std::uint64_t v = load_u64(p);
+    const std::uint64_t m = nondigit_mask(v);
+    const int k = m ? (std::countr_zero(m) >> 3) : 8;
+    if (k == 0) return false;
+    if (k > 1 && *p == '0') return false;  // leading zero
+    mant = parse_k_digits(v, k);
+    int_digits = k;
+    p += k;
+    if (k == 8 && p < e && is_digit(*p)) {
+      // >8 integer digits: read remaining up to 15 total digits.
+      while (p < e && is_digit(*p)) {
+        if (int_digits >= 15) {
+          p = start;
+          auto res = std::from_chars(p, e, out);
+          if (res.ec != std::errc() || !std::isfinite(out)) return false;
+          p = res.ptr;
+          return true;
+        }
+        mant = mant * 10ULL + static_cast<std::uint64_t>(*p - '0');
+        ++int_digits;
+        ++p;
+      }
+    }
+  } else {
+    if (!is_digit(*p)) return false;
+    if (*p == '0' && p + 1 < e && is_digit(p[1])) return false;
+    while (p < e && is_digit(*p)) {
+      mant = mant * 10ULL + static_cast<std::uint64_t>(*p - '0');
+      ++int_digits;
+      ++p;
+    }
+  }
+
+  int frac_digits = 0;
+  std::uint64_t frac = 0;
+  if (p < e && *p == '.') {
+    ++p;
+    if (p >= e || !is_digit(*p)) return false;  // trailing '.' is invalid JSON
+    if (p + 8 <= e) {
+      const std::uint64_t vf = load_u64(p);
+      const std::uint64_t mf = nondigit_mask(vf);
+      const int kf = mf ? (std::countr_zero(mf) >> 3) : 8;
+      frac = parse_k_digits(vf, kf);
+      frac_digits = kf;
+      p += kf;
+      if (kf == 8 && p < e && is_digit(*p)) {
+        p = start;
+        auto res = std::from_chars(p, e, out);
+        if (res.ec != std::errc() || !std::isfinite(out)) return false;
+        p = res.ptr;
+        return true;
+      }
+    } else {
+      while (p < e && is_digit(*p)) {
+        frac = frac * 10ULL + static_cast<std::uint64_t>(*p - '0');
+        ++frac_digits;
+        ++p;
+      }
+    }
+  }
+
+  if (p < e && (*p == 'e' || *p == 'E')) {
+    p = start;
+    auto res = std::from_chars(p, e, out);
+    if (res.ec != std::errc() || !std::isfinite(out)) return false;
+    p = res.ptr;
+    return true;
+  }
+
+  if (int_digits + frac_digits > 15 || frac_digits > 8) {
+    p = start;
+    auto res = std::from_chars(p, e, out);
+    if (res.ec != std::errc() || !std::isfinite(out)) return false;
+    p = res.ptr;
+    return true;
+  }
+
+  double val;
+  if (frac_digits == 0) {
+    val = static_cast<double>(mant);
+  } else {
+    const std::uint64_t combined = mant * kIntPow10[frac_digits] + frac;
+    val = static_cast<double>(combined) / kPow10[frac_digits];
+  }
+  out = neg ? -val : val;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Enum conversion helpers
+// ---------------------------------------------------------------------------
+
+Side side_from(std::string_view s) noexcept {
+  if (s == "buy") return Side::Buy;
+  if (s == "sell") return Side::Sell;
+  return Side::Unknown;
+}
+
+BookSide book_side_from(std::string_view s) noexcept {
+  if (s == "bid") return BookSide::Bid;
+  if (s == "ask") return BookSide::Ask;
+  return BookSide::Unknown;
+}
+
+L3Action l3_action_from(std::string_view s) noexcept {
+  if (s == "new") return L3Action::New;
+  if (s == "change") return L3Action::Change;
+  if (s == "delete") return L3Action::Delete;
+  return L3Action::Unknown;
+}
+
+TradeAt trade_at_from(std::string_view s) noexcept {
+  if (s == "ask") return TradeAt::Ask;
+  if (s == "bid") return TradeAt::Bid;
+  if (s == "mid") return TradeAt::Mid;
+  return TradeAt::None;
+}
+
+// ---------------------------------------------------------------------------
+// simdjson on-demand array/row parsers
+// ---------------------------------------------------------------------------
 
 bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
   count = 0;
@@ -329,19 +439,20 @@ bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
     ++p;
     return true;
   }
+  out.reserve(out.size() + static_cast<std::size_t>(e - p) / 10 + 4);
   while (true) {
     skip_ws();
     if (p >= e || *p != '[') return false;
     ++p;
     skip_ws();
     double price = 0;
-    if (!fast_double(p, e, price)) return false;
+    if (!parse_double_exact(p, e, price)) return false;
     skip_ws();
     if (p >= e || *p != ',') return false;
     ++p;
     skip_ws();
     std::int64_t size = 0;
-    if (!parse_int_fast(p, e, size)) return false;
+    if (!parse_int_exact(p, e, size)) return false;
     skip_ws();
     if (p >= e || *p != ']') return false;
     ++p;
@@ -365,7 +476,7 @@ bool parse_string_array(value v, std::vector<std::string_view>& out, std::size_t
   count = 0;
   return for_each_element(v, [&](value ev) -> bool {
     std::string_view s;
-    if (!get_sv(ev, s)) return false;
+    if (ev.get_string().get(s) != simdjson::SUCCESS) return false;
     out.push_back(s);
     ++count;
     return true;
@@ -375,33 +486,86 @@ bool parse_string_array(value v, std::vector<std::string_view>& out, std::size_t
 bool parse_chain_row(value v, OptionChainRow& row) {
   object robj;
   if (v.get_object().get(robj) != simdjson::SUCCESS) return false;
+  bool has_primary_iv = false;
   const bool ok = for_each_field(robj, [&](std::string_view k, value& fv) -> bool {
     auto opt_double = [&](std::optional<double>& slot) -> bool {
+      if (consume_null(fv)) return true;
       double d = 0;
       if (!get_double(fv, d)) return false;
       slot = d;
       return true;
     };
-    if (k == "strike") return get_double(fv, row.strike);
-    if (k == "right") return get_sv(fv, row.right);
-    if (k == "expiry" || k == "expiration") return get_sv(fv, row.expiry);
-    if (k == "bid") return opt_double(row.bid);
-    if (k == "ask") return opt_double(row.ask);
-    if (k == "last") return opt_double(row.last);
-    if (k == "volume") return opt_double(row.volume);
-    if (k == "openInterest" || k == "open_interest") return opt_double(row.open_interest);
-    if (k == "iv" || k == "bidIv" || k == "midIv") return opt_double(row.iv);
-    if (k == "ivError" || k == "iv_error") return opt_double(row.iv_error);
-    if (k == "delta") return opt_double(row.delta);
-    if (k == "gamma") return opt_double(row.gamma);
-    if (k == "theta") return opt_double(row.theta);
-    if (k == "vega") return opt_double(row.vega);
-    if (k == "rho") return opt_double(row.rho);
-    if (k == "vanna") return opt_double(row.vanna);
-    if (k == "charm") return opt_double(row.charm);
-    if (k == "vomma") return opt_double(row.vomma);
-    if (k == "veta") return opt_double(row.veta);
-    return true;  // unknown keys stay reachable through raw_json()
+    switch (k.size()) {
+      case 2:
+        if (k == "iv") {
+          if (consume_null(fv)) return true;
+          double d = 0;
+          if (!get_double(fv, d)) return false;
+          row.iv = d;
+          has_primary_iv = true;
+          return true;
+        }
+        return true;
+      case 3:
+        if (k == "bid") return opt_double(row.bid);
+        if (k == "ask") return opt_double(row.ask);
+        if (k == "rho") return opt_double(row.rho);
+        return true;
+      case 4:
+        if (k == "last") return opt_double(row.last);
+        if (k == "vega") return opt_double(row.vega);
+        if (k == "veta") return opt_double(row.veta);
+        return true;
+      case 5:
+        if (k == "right") return get_opt_sv(fv, row.right);
+        if (k == "delta") return opt_double(row.delta);
+        if (k == "gamma") return opt_double(row.gamma);
+        if (k == "theta") return opt_double(row.theta);
+        if (k == "vanna") return opt_double(row.vanna);
+        if (k == "charm") return opt_double(row.charm);
+        if (k == "vomma") return opt_double(row.vomma);
+        if (k == "bidIv" || k == "midIv") {
+          if (has_primary_iv) return true;
+          if (consume_null(fv)) return true;
+          double d = 0;
+          if (!get_double(fv, d)) return false;
+          if (!row.iv.has_value()) row.iv = d;
+          return true;
+        }
+        return true;
+      case 6:
+        if (k == "strike") return get_opt_double(fv, row.strike);
+        if (k == "expiry") return get_opt_sv(fv, row.expiry);
+        if (k == "volume") return opt_double(row.volume);
+        return true;
+      case 7:
+        if (k == "ivError") return opt_double(row.iv_error);
+        return true;
+      case 8:
+        if (k == "iv_error") return opt_double(row.iv_error);
+        return true;
+      case 10:
+        if (k == "expiration") return get_opt_sv(fv, row.expiry);
+        return true;
+      case 11:
+        if (k == "implied_vol") {
+          if (has_primary_iv) return true;
+          if (consume_null(fv)) return true;
+          double d = 0;
+          if (!get_double(fv, d)) return false;
+          if (!row.iv.has_value()) row.iv = d;
+          return true;
+        }
+        return true;
+      case 12:
+        if (k == "openInterest") return opt_double(row.open_interest);
+        return true;
+      case 13:
+        if (k == "open_interest") return opt_double(row.open_interest);
+        return true;
+      default:
+        return true;
+    }
   });
   if (!ok) return false;
   std::string_view raw;
@@ -420,39 +584,20 @@ bool parse_chain_rows(value v, std::vector<OptionChainRow>& out, std::size_t& co
   });
 }
 
-Side side_from(std::string_view s) {
-  if (s == "buy") return Side::Buy;
-  if (s == "sell") return Side::Sell;
-  return Side::Unknown;
-}
-
-BookSide book_side_from(std::string_view s) {
-  return s == "ask" ? BookSide::Ask : BookSide::Bid;
-}
-
-L3Action l3_action_from(std::string_view s) {
-  if (s == "change") return L3Action::Change;
-  if (s == "delete") return L3Action::Delete;
-  return L3Action::New;
-}
-
-TradeAt trade_at_from(std::string_view s) {
-  if (s == "ask") return TradeAt::Ask;
-  if (s == "bid") return TradeAt::Bid;
-  if (s == "mid") return TradeAt::Mid;
-  return TradeAt::None;
-}
+// ---------------------------------------------------------------------------
+// simdjson on-demand full object parser (switch-on-length key dispatch)
+// ---------------------------------------------------------------------------
 
 bool parse_object(object& obj, ParsedFrame& out) {
   out.clear();
 
-  std::string_view type, symbol, side_s, exch, contract, order_id, action_s, right, expiry, occ, at_s,
-      plan_s, state_s, code_s, message_s, channel_s;
+  std::string_view type, symbol, side_s, exch, contract, order_id, action_s, right, expiry, occ,
+      at_s, plan_s, state_s, code_s, message_s, channel_s, requires_s;
   double price = 0, bid = 0, ask = 0, imbalance = 0, strike = 0;
   std::int64_t size = 0, ts = 0, tsu = 0, priority = 0, seq = 0, ord = 0, ns = 0, bid_size = 0,
-                ask_size = 0, quote_ts = 0, dropped = 0, snap_i = 0, snap_rows = 0, exchange = 0,
-                condition = 0;
-  bool snap = false, inferred = false;
+               ask_size = 0, quote_ts = 0, dropped = 0, snap_i = 0, snap_rows = 0, exchange = 0,
+               condition = 0;
+  bool snap = false, inferred = false, has_id = false;
   std::uint64_t id = 0;
   std::uint32_t count = 0;
   bool has_bids = false, has_asks = false, has_caps = false, has_subs = false;
@@ -471,161 +616,215 @@ bool parse_object(object& obj, ParsedFrame& out) {
   std::size_t caps_start = 0, caps_len = 0, subs_start = 0, subs_len = 0;
 
   bool ok = for_each_field(obj, [&](std::string_view k, value& fv) -> bool {
-    if (k == "type") return get_sv(fv, type);
-    if (k == "symbol") return get_sv(fv, symbol);
-    if (k == "price") return get_double(fv, price);
-    if (k == "size") return get_i64(fv, size);
-    if (k == "side") return get_sv(fv, side_s);
-    if (k == "exch") return get_sv(fv, exch);
-    if (k == "ts") return get_i64(fv, ts);
-    if (k == "tsu") return get_i64(fv, tsu);
-    if (k == "bid") return get_double(fv, bid);
-    if (k == "ask") return get_double(fv, ask);
-    if (k == "bid_size" || k == "bidSize") return get_i64(fv, bid_size);
-    if (k == "ask_size" || k == "askSize") return get_i64(fv, ask_size);
-    if (k == "imbalance") return get_double(fv, imbalance);
-    if (k == "bids") {
-      has_bids = true;
-      bids_start = out.levels.size();
-      return parse_levels(fv, out.levels, bids_len);
-    }
-    if (k == "asks") {
-      has_asks = true;
-      asks_start = out.levels.size();
-      return parse_levels(fv, out.levels, asks_len);
-    }
-    if (k == "contract") return get_sv(fv, contract);
-    if (k == "order_id") return get_sv(fv, order_id);
-    if (k == "action") return get_sv(fv, action_s);
-    if (k == "priority") return get_i64(fv, priority);
-    if (k == "seq") return get_i64(fv, seq);
-    if (k == "ord") return get_i64(fv, ord);
-    if (k == "snap") return get_bool(fv, snap);
-    if (k == "snap_i") return get_i64(fv, snap_i);
-    if (k == "snap_rows") return get_i64(fv, snap_rows);
-    if (k == "inferred") return get_bool(fv, inferred);
-    if (k == "ns") return get_i64(fv, ns);
-    if (k == "expiry") return get_sv(fv, expiry);
-    if (k == "right") return get_sv(fv, right);
-    if (k == "occ") return get_sv(fv, occ);
-    if (k == "strike") return get_double(fv, strike);
-    if (k == "quoteTs" || k == "quote_ts") return get_i64(fv, quote_ts);
-    if (k == "at") return get_sv(fv, at_s);
-    if (k == "exchange") {
-      std::int64_t v = 0;
-      if (!get_i64(fv, v)) return false;
-      exchange = v;
-      return true;
-    }
-    if (k == "condition") {
-      std::int64_t v = 0;
-      if (!get_i64(fv, v)) return false;
-      condition = v;
-      return true;
-    }
-    if (k == "plan") return get_sv(fv, plan_s);
-    if (k == "capabilities") {
-      has_caps = true;
-      caps_start = out.views.size();
-      return parse_string_array(fv, out.views, caps_len);
-    }
-    if (k == "subscribed") {
-      has_subs = true;
-      subs_start = out.views.size();
-      return parse_string_array(fv, out.views, subs_len);
-    }
-    if (k == "state") return get_sv(fv, state_s);
-    if (k == "channel") return get_sv(fv, channel_s);
-    if (k == "symbols") {
-      simdjson::ondemand::json_type jt;
-      if (fv.type().get(jt) != simdjson::SUCCESS) return false;
-      if (jt != simdjson::ondemand::json_type::array) return true;
-      has_sym_array = true;
-      syms_start = out.views.size();
-      return parse_string_array(fv, out.views, syms_len);
-    }
-    if (k == "code") return get_sv(fv, code_s);
-    if (k == "message") return get_sv(fv, message_s);
-    if (k == "id") return get_u64(fv, id);
-    if (k == "count") {
-      std::uint64_t c = 0;
-      if (!get_u64(fv, c)) return false;
-      count = static_cast<std::uint32_t>(c);
-      return true;
-    }
-    if (k == "warning") {
-      object wobj;
-      if (fv.get_object().get(wobj) != simdjson::SUCCESS) return false;
-      return for_each_field(wobj, [&](std::string_view wk, value& wv) -> bool {
-        if (wk == "code") return get_sv(wv, code_s);
-        if (wk == "dropped") return get_i64(wv, dropped);
-        return true;
-      });
-    }
-    if (k == "error") {
-      object eobj;
-      if (fv.get_object().get(eobj) != simdjson::SUCCESS) return false;
-      return for_each_field(eobj, [&](std::string_view ek, value& ev) -> bool {
-        if (ek == "code") return get_sv(ev, code_s);
-        if (ek == "message") return get_sv(ev, message_s);
-        return true;
-      });
-    }
-    if (k == "options" || k == "rows") {
-      simdjson::ondemand::json_type jt;
-      if (fv.type().get(jt) != simdjson::SUCCESS) return false;
-      if (jt == simdjson::ondemand::json_type::array) {
-        std::size_t n = 0;
-        if (!parse_chain_rows(fv, out.chain_rows, n)) return false;
-        if (count == 0) count = static_cast<std::uint32_t>(n);
-      } else if (jt == simdjson::ondemand::json_type::object) {
-        // `welcome` carries an `options` package block.
-        object oobj;
-        if (fv.get_object().get(oobj) != simdjson::SUCCESS) return false;
-        has_welcome_options = true;
-        if (!for_each_field(oobj, [&](std::string_view ok, value& ov) -> bool {
-              if (ok == "plan") return get_sv(ov, w_options_plan);
-              if (ok == "level") {
-                std::int64_t v = 0;
-                if (!get_i64(ov, v)) return false;
-                w_options_level = v;
-                return true;
-              }
-              if (ok == "chain") return get_bool(ov, w_options_chain);
-              if (ok == "trades") return get_bool(ov, w_options_trades);
-              if (ok == "history_years") return get_double(ov, w_options_hist);
-              if (ok == "delayed") return get_bool(ov, w_options_delayed);
-              return true;
-            })) {
-          return false;
+    switch (k.size()) {
+      case 2:
+        if (k == "ts") return get_opt_i64(fv, ts);
+        if (k == "ns") return get_opt_i64(fv, ns);
+        if (k == "at") return get_opt_sv(fv, at_s);
+        if (k == "id") {
+          if (consume_null(fv)) return true;
+          std::uint64_t tmp = 0;
+          if (fv.get_uint64().get(tmp) == simdjson::SUCCESS) {
+            id = tmp;
+            has_id = true;
+          }
+          return true;
         }
-      }
-      return true;
-    }
-    if (k == "caps") {
-      object cobj;
-      if (fv.get_object().get(cobj) != simdjson::SUCCESS) return false;
-      has_welcome_caps = true;
-      return for_each_field(cobj, [&](std::string_view ck, value& cv) -> bool {
-        if (ck == "ticks") return get_bool(cv, w_cap_ticks);
-        if (ck == "book") return get_bool(cv, w_cap_book);
-        if (ck == "l3") return get_bool(cv, w_cap_l3);
-        if (ck == "delayed") return get_bool(cv, w_cap_delayed);
-        if (ck == "history_years") return get_double(cv, w_cap_hist);
         return true;
-      });
-    }
-    if (k == "futures") {
-      object fobj;
-      if (fv.get_object().get(fobj) != simdjson::SUCCESS) return false;
-      has_welcome_futures = true;
-      return for_each_field(fobj, [&](std::string_view fk, value& fvv) -> bool {
-        if (fk == "plan") return get_sv(fvv, w_futures_plan);
-        if (fk == "delayed") return get_bool(fvv, w_futures_delayed);
+      case 3:
+        if (k == "tsu") return get_opt_i64(fv, tsu);
+        if (k == "bid") return get_opt_double(fv, bid);
+        if (k == "ask") return get_opt_double(fv, ask);
+        if (k == "seq") return get_opt_i64(fv, seq);
+        if (k == "ord") return get_opt_i64(fv, ord);
+        if (k == "occ") return get_opt_sv(fv, occ);
         return true;
-      });
+      case 4:
+        if (k == "type") return get_opt_sv(fv, type);
+        if (k == "size") return get_opt_i64(fv, size);
+        if (k == "side") return get_opt_sv(fv, side_s);
+        if (k == "exch") return get_opt_sv(fv, exch);
+        if (k == "bids") {
+          if (consume_null(fv)) return true;
+          has_bids = true;
+          bids_start = out.levels.size();
+          return parse_levels(fv, out.levels, bids_len);
+        }
+        if (k == "asks") {
+          if (consume_null(fv)) return true;
+          has_asks = true;
+          asks_start = out.levels.size();
+          return parse_levels(fv, out.levels, asks_len);
+        }
+        if (k == "snap") return get_opt_bool(fv, snap);
+        if (k == "plan") return get_opt_sv(fv, plan_s);
+        if (k == "code") return get_opt_sv(fv, code_s);
+        if (k == "caps") {
+          if (consume_null(fv)) return true;
+          object cobj;
+          if (fv.get_object().get(cobj) != simdjson::SUCCESS) return false;
+          has_welcome_caps = true;
+          return for_each_field(cobj, [&](std::string_view ck, value& cv) -> bool {
+            if (ck == "ticks") return get_opt_bool(cv, w_cap_ticks);
+            if (ck == "book") return get_opt_bool(cv, w_cap_book);
+            if (ck == "l3") return get_opt_bool(cv, w_cap_l3);
+            if (ck == "delayed") return get_opt_bool(cv, w_cap_delayed);
+            if (ck == "history_years") return get_opt_double(cv, w_cap_hist);
+            return true;
+          });
+        }
+        if (k == "rows") {
+          if (consume_null(fv)) return true;
+          simdjson::ondemand::json_type jt;
+          if (fv.type().get(jt) != simdjson::SUCCESS) return false;
+          if (jt == simdjson::ondemand::json_type::array) {
+            std::size_t n = 0;
+            if (!parse_chain_rows(fv, out.chain_rows, n)) return false;
+            if (count == 0) count = static_cast<std::uint32_t>(n);
+          }
+          return true;
+        }
+        return true;
+      case 5:
+        if (k == "price") return get_opt_double(fv, price);
+        if (k == "right") return get_opt_sv(fv, right);
+        if (k == "state") return get_opt_sv(fv, state_s);
+        if (k == "count") {
+          if (consume_null(fv)) return true;
+          std::uint64_t c = 0;
+          if (fv.get_uint64().get(c) == simdjson::SUCCESS) {
+            count = static_cast<std::uint32_t>(c);
+          }
+          return true;
+        }
+        if (k == "error") {
+          if (consume_null(fv)) return true;
+          object eobj;
+          if (fv.get_object().get(eobj) != simdjson::SUCCESS) return false;
+          return for_each_field(eobj, [&](std::string_view ek, value& ev) -> bool {
+            if (ek == "code") return get_opt_sv(ev, code_s);
+            if (ek == "message") return get_opt_sv(ev, message_s);
+            if (ek == "symbol") return get_opt_sv(ev, symbol);
+            if (ek == "requires") return get_opt_sv(ev, requires_s);
+            return true;
+          });
+        }
+        return true;
+      case 6:
+        if (k == "symbol") return get_opt_sv(fv, symbol);
+        if (k == "action") return get_opt_sv(fv, action_s);
+        if (k == "snap_i") return get_opt_i64(fv, snap_i);
+        if (k == "expiry") return get_opt_sv(fv, expiry);
+        if (k == "strike") return get_opt_double(fv, strike);
+        return true;
+      case 7:
+        if (k == "bidSize") return get_opt_i64(fv, bid_size);
+        if (k == "askSize") return get_opt_i64(fv, ask_size);
+        if (k == "quoteTs") return get_opt_i64(fv, quote_ts);
+        if (k == "channel") return get_opt_sv(fv, channel_s);
+        if (k == "symbols") {
+          if (consume_null(fv)) return true;
+          simdjson::ondemand::json_type jt;
+          if (fv.type().get(jt) != simdjson::SUCCESS) return false;
+          if (jt != simdjson::ondemand::json_type::array) return true;
+          has_sym_array = true;
+          syms_start = out.views.size();
+          return parse_string_array(fv, out.views, syms_len);
+        }
+        if (k == "message") return get_opt_sv(fv, message_s);
+        if (k == "dropped") return get_opt_i64(fv, dropped);
+        if (k == "warning") {
+          if (consume_null(fv)) return true;
+          object wobj;
+          if (fv.get_object().get(wobj) != simdjson::SUCCESS) return false;
+          return for_each_field(wobj, [&](std::string_view wk, value& wv) -> bool {
+            if (wk == "code") return get_opt_sv(wv, code_s);
+            if (wk == "dropped") return get_opt_i64(wv, dropped);
+            return true;
+          });
+        }
+        if (k == "options") {
+          if (consume_null(fv)) return true;
+          simdjson::ondemand::json_type jt;
+          if (fv.type().get(jt) != simdjson::SUCCESS) return false;
+          if (jt == simdjson::ondemand::json_type::array) {
+            std::size_t n = 0;
+            if (!parse_chain_rows(fv, out.chain_rows, n)) return false;
+            if (count == 0) count = static_cast<std::uint32_t>(n);
+          } else if (jt == simdjson::ondemand::json_type::object) {
+            object oobj;
+            if (fv.get_object().get(oobj) != simdjson::SUCCESS) return false;
+            has_welcome_options = true;
+            if (!for_each_field(oobj, [&](std::string_view ok, value& ov) -> bool {
+                  if (ok == "plan") return get_opt_sv(ov, w_options_plan);
+                  if (ok == "level") return get_opt_i64(ov, w_options_level);
+                  if (ok == "chain") return get_opt_bool(ov, w_options_chain);
+                  if (ok == "trades") return get_opt_bool(ov, w_options_trades);
+                  if (ok == "history_years") return get_opt_double(ov, w_options_hist);
+                  if (ok == "delayed") return get_opt_bool(ov, w_options_delayed);
+                  return true;
+                })) {
+              return false;
+            }
+          }
+          return true;
+        }
+        if (k == "futures") {
+          if (consume_null(fv)) return true;
+          object fobj;
+          if (fv.get_object().get(fobj) != simdjson::SUCCESS) return false;
+          has_welcome_futures = true;
+          return for_each_field(fobj, [&](std::string_view fk, value& fvv) -> bool {
+            if (fk == "plan") return get_opt_sv(fvv, w_futures_plan);
+            if (fk == "delayed") return get_opt_bool(fvv, w_futures_delayed);
+            return true;
+          });
+        }
+        return true;
+      case 8:
+        if (k == "bid_size") return get_opt_i64(fv, bid_size);
+        if (k == "ask_size") return get_opt_i64(fv, ask_size);
+        if (k == "contract") return get_opt_sv(fv, contract);
+        if (k == "order_id") return get_opt_sv(fv, order_id);
+        if (k == "priority") return get_opt_i64(fv, priority);
+        if (k == "inferred") return get_opt_bool(fv, inferred);
+        if (k == "quote_ts") return get_opt_i64(fv, quote_ts);
+        if (k == "exchange") {
+          if (consume_null(fv)) return true;
+          get_i64(fv, exchange);
+          return true;
+        }
+        if (k == "requires") return get_opt_sv(fv, requires_s);
+        return true;
+      case 9:
+        if (k == "imbalance") return get_opt_double(fv, imbalance);
+        if (k == "snap_rows") return get_opt_i64(fv, snap_rows);
+        if (k == "condition") {
+          if (consume_null(fv)) return true;
+          get_i64(fv, condition);
+          return true;
+        }
+        return true;
+      case 10:
+        if (k == "expiration") return get_opt_sv(fv, expiry);
+        if (k == "subscribed") {
+          if (consume_null(fv)) return true;
+          has_subs = true;
+          subs_start = out.views.size();
+          return parse_string_array(fv, out.views, subs_len);
+        }
+        return true;
+      case 12:
+        if (k == "capabilities") {
+          if (consume_null(fv)) return true;
+          has_caps = true;
+          caps_start = out.views.size();
+          return parse_string_array(fv, out.views, caps_len);
+        }
+        return true;
+      default:
+        return true;
     }
-    return true;  // unknown fields are ignored (raw_json() stays available)
   });
   if (!ok) return false;
 
@@ -655,10 +854,15 @@ bool parse_object(object& obj, ParsedFrame& out) {
   } else if (type == "book") {
     out.kind = FrameKind::Book;
     out.book.symbol = symbol;
-    if (has_bids && bids_len > 0) out.book.bids = std::span<const Level>(out.levels.data() + bids_start, bids_len);
-    if (has_asks && asks_len > 0) out.book.asks = std::span<const Level>(out.levels.data() + asks_start, asks_len);
+    if (has_bids && bids_len > 0) {
+      out.book.bids = std::span<const Level>(out.levels.data() + bids_start, bids_len);
+    }
+    if (has_asks && asks_len > 0) {
+      out.book.asks = std::span<const Level>(out.levels.data() + asks_start, asks_len);
+    }
     out.book.imbalance = imbalance;
     out.book.ts = ts;
+    out.book.tsu = tsu;
     out.book.raw = out.raw;
   } else if (type == "l3") {
     out.kind = FrameKind::L3;
@@ -702,21 +906,25 @@ bool parse_object(object& obj, ParsedFrame& out) {
   } else if (type == "flash") {
     out.kind = FrameKind::Flash;
     out.flash.symbol = symbol;
+    out.flash.price = price;
+    out.flash.size = size;
     out.flash.raw = out.raw;
   } else if (type == "chain" || type == "options" || type == "option_chain") {
     out.kind = FrameKind::OptionChain;
     out.chain.symbol = symbol;
     out.chain.count = count == 0 ? static_cast<std::uint32_t>(out.chain_rows.size()) : count;
     if (!out.chain_rows.empty()) {
-      out.chain.rows = std::span<const OptionChainRow>(out.chain_rows.data(), out.chain_rows.size());
+      out.chain.rows =
+          std::span<const OptionChainRow>(out.chain_rows.data(), out.chain_rows.size());
     }
     out.chain.raw = out.raw;
   } else if (type == "welcome") {
     out.kind = FrameKind::Welcome;
     out.welcome.plan = plan_s;
-    (void)has_caps;
-    (void)caps_len;
-    (void)caps_start;
+    if (has_caps && caps_len > 0) {
+      out.welcome.capabilities =
+          std::span<const std::string_view>(out.views.data() + caps_start, caps_len);
+    }
     if (has_welcome_caps) {
       out.welcome.has_caps = true;
       out.welcome.caps.ticks = w_cap_ticks;
@@ -740,14 +948,16 @@ bool parse_object(object& obj, ParsedFrame& out) {
       out.welcome.options.delayed = w_options_delayed;
     }
     if (has_subs && subs_len > 0) {
-      out.welcome.subscribed = std::span<const std::string_view>(out.views.data() + subs_start, subs_len);
+      out.welcome.subscribed =
+          std::span<const std::string_view>(out.views.data() + subs_start, subs_len);
     }
     out.welcome.raw = out.raw;
   } else if (type == "subscribed") {
     out.kind = FrameKind::Subscribed;
     out.subscribed.channel = channel_s;
     if (has_sym_array && syms_len > 0) {
-      out.subscribed.symbols = std::span<const std::string_view>(out.views.data() + syms_start, syms_len);
+      out.subscribed.symbols =
+          std::span<const std::string_view>(out.views.data() + syms_start, syms_len);
     }
     out.subscribed.raw = out.raw;
   } else if (type == "feed") {
@@ -763,6 +973,8 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.kind = FrameKind::Error;
     out.error.code = code_s;
     out.error.message = message_s;
+    out.error.symbol = symbol;
+    out.error.requires_plan = requires_s;
     out.error.raw = out.raw;
   } else if (type == "pong") {
     out.kind = FrameKind::Pong;
@@ -770,63 +982,28 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.pong.raw = out.raw;
   } else if (type == "ping") {
     out.kind = FrameKind::Ping;
+    out.ping_id = id;
+    out.has_ping_id = has_id;
   } else {
     out.kind = FrameKind::Unknown;
   }
   return true;
 }
 
-
-inline bool parse_int_fast(const char*& p, const char* e, std::int64_t& out) {
-  const char* start = p;
-  bool neg = false;
-  if (p < e && (*p == '-' || *p == '+')) {
-    neg = (*p == '-');
-    ++p;
-  }
-  if (p + 8 > e) {
-    p = start;
-    return parse_int_slow(p, e, out);
-  }
-  const std::uint64_t v = load_u64(p);
-  const std::uint64_t m = nondigit_mask(v);
-  const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
-  if (k == 0) {
-    p = start;
-    return parse_int_slow(p, e, out);
-  }
-  const char* after = p + k;
-  if (after < e && (*after == '.' || *after == 'e' || *after == 'E' || is_digit(*after))) {
-    p = start;
-    return parse_int_slow(p, e, out);
-  }
-  static constexpr double kInvPow10[] = {1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1};
-  const double scaled = static_cast<double>(parse_8digits(pad_digits_tail(v, k))) * kInvPow10[k];
-  const std::int64_t value = static_cast<std::int64_t>(scaled + 0.5);
-  p = after;
-  out = neg ? -static_cast<std::int64_t>(value) : static_cast<std::int64_t>(value);
-  return true;
-}
-
 // ---------------------------------------------------------------------------
-// Fast path for large `book` frames.
-//
-// A 400-level-per-side book frame is ~25 KB / ~2400 JSON tokens; simdjson
-// on-demand traversal costs ~25us on it. This scanner reads the frame directly
-// and falls back to the on-demand parser on any unexpected form.
+// Direct compact JSON fast-path scanners (tick, bbo, l3, book)
+// Any unexpected token, escape, null, or unknown key returns false and falls
+// back cleanly to simdjson on-demand. All state is staged in stack locals.
 // ---------------------------------------------------------------------------
+
 struct JsonScanner {
   const char* p;
   const char* e;
 
-  void ws() {
+  void ws() noexcept {
     while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
   }
-  bool peek(char c) {
-    ws();
-    return p < e && *p == c;
-  }
-  bool take(char c) {
+  bool take(char c) noexcept {
     ws();
     if (p < e && *p == c) {
       ++p;
@@ -834,14 +1011,14 @@ struct JsonScanner {
     }
     return false;
   }
-  // Plain string without escapes (the fast-path callers fall back otherwise).
-  bool string(std::string_view& out) {
+  bool string(std::string_view& out) noexcept {
     ws();
     if (p >= e || *p != '"') return false;
     ++p;
     const char* start = p;
     while (p < e && *p != '"') {
-      if (*p == '\\') return false;
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c == '\\' || c < 0x20 || c >= 0x80) return false;
       ++p;
     }
     if (p >= e) return false;
@@ -849,160 +1026,189 @@ struct JsonScanner {
     ++p;
     return true;
   }
-  bool skip_string() {
+  bool boolean(bool& out) noexcept {
     ws();
-    if (p >= e || *p != '"') return false;
-    ++p;
-    while (p < e) {
-      if (*p == '\\') {
-        p += 2;
-        continue;
-      }
-      if (*p == '"') {
-        ++p;
-        return true;
-      }
-      ++p;
+    if (e - p >= 4 && std::memcmp(p, "true", 4) == 0) {
+      out = true;
+      p += 4;
+      return true;
+    }
+    if (e - p >= 5 && std::memcmp(p, "false", 5) == 0) {
+      out = false;
+      p += 5;
+      return true;
     }
     return false;
   }
-  bool number_double(double& out) {
+  bool number_double(double& out) noexcept {
     ws();
-    return fast_double(p, e, out);
+    return parse_double_exact(p, e, out);
   }
-  bool number_int(std::int64_t& out) {
+  bool number_int(std::int64_t& out) noexcept {
     ws();
-    return parse_int_fast(p, e, out);
-  }
-  bool skip_value() {
-    ws();
-    if (p >= e) return false;
-    char c = *p;
-    if (c == '"') return skip_string();
-    if (c == '{' || c == '[') {
-      char open = c;
-      char close = (c == '{') ? '}' : ']';
-      int depth = 0;
-      while (p < e) {
-        c = *p;
-        if (c == '"') {
-          if (!skip_string()) return false;
-          continue;
-        }
-        if (c == open) ++depth;
-        if (c == close) {
-          --depth;
-          ++p;
-          if (depth == 0) return true;
-          continue;
-        }
-        ++p;
-      }
-      return false;
-    }
-    // number / true / false / null
-    while (p < e && *p != ',' && *p != '}' && *p != ']') ++p;
-    return true;
+    return parse_int_exact(p, e, out);
   }
   bool levels_array(std::vector<Level>& levels, std::size_t& count) {
     count = 0;
-    // Lean compact path: no whitespace, at most 8 integer digits / 8 fraction
-    // digits per number, no exponents. Reading up to 8 bytes at a time is safe:
-    // the parser contract guarantees SIMDJSON_PADDING readable bytes past the end
-    // and the caller verified at least 8 padding bytes. Any unexpected form
-    // returns false and the caller falls back to the on-demand parser.
     if (p >= e || *p != '[') return false;
     ++p;
     if (p < e && *p == ']') {
       ++p;
       return true;
     }
-    static constexpr double kInvPow10[] = {1.0,      1e-1, 1e-2, 1e-3, 1e-4,
-                                           1e-5,     1e-6, 1e-7, 1e-8};
+    const std::size_t base = levels.size();
+    const std::size_t max_add = static_cast<std::size_t>(e - p) / 5 + 2;
+    levels.reserve(base + max_add);
+
+    auto fail = [&] {
+      levels.resize(base);
+      return false;
+    };
+
     for (;;) {
-      if (p >= e || *p != '[') return false;
-      ++p;
-      bool neg = false;
-      if (p < e && *p == '-') {
-        neg = true;
+      const char* const level_start = p;
+      // Fast inline path: 1('[') + 1('-') + 7(int) + 1('.') + 7(frac) + 1(',') + 8(size load) + 2('],') = 28.
+      if (p + 28 <= e) {
+        if (*p != '[') return fail();
         ++p;
+        const bool neg = (*p == '-');
+        p += neg;
+
+        const std::uint64_t vp = load_u64(p);
+        const std::uint64_t mp = nondigit_mask(vp);
+        if (mp != 0) {
+          const int kp = std::countr_zero(mp) >> 3;
+          if (kp == 0 || (kp > 1 && *p == '0')) return fail();
+          const unsigned shift_p = static_cast<unsigned>(8 - kp) * 8u;
+          std::uint64_t mant =
+              parse_8digits((vp << shift_p) | (0x3030303030303030ULL & ((1ULL << shift_p) - 1ULL)));
+          p += kp;
+
+          double price;
+          if (*p == '.') {
+            ++p;
+            const std::uint64_t vf = load_u64(p);
+            const std::uint64_t mf = nondigit_mask(vf);
+            if (mf == 0) goto slow_level;
+            const int kf = std::countr_zero(mf) >> 3;
+            if (kf == 0) return fail();
+            const unsigned shift_f = static_cast<unsigned>(8 - kf) * 8u;
+            const std::uint64_t frac = parse_8digits(
+                (vf << shift_f) | (0x3030303030303030ULL & ((1ULL << shift_f) - 1ULL)));
+            p += kf;
+            mant = mant * kIntPow10[kf] + frac;  // <= 14 digits < 2^53: exact
+            price = static_cast<double>(mant) / kPow10[kf];  // 0-ULP IEEE-754 exact
+          } else {
+            price = static_cast<double>(mant);
+          }
+
+          if (*p != ',') {
+            if (*p == 'e' || *p == 'E') goto slow_level;
+            return fail();
+          }
+          ++p;
+
+          const std::uint64_t vs = load_u64(p);
+          const std::uint64_t ms = nondigit_mask(vs);
+          if (ms == 0) goto slow_level;
+          const int ks = std::countr_zero(ms) >> 3;
+          if (ks == 0) {
+            if (*p == '-') goto slow_level;
+            return fail();
+          }
+          if (ks > 1 && *p == '0') return fail();
+          const unsigned shift_s = static_cast<unsigned>(8 - ks) * 8u;
+          const std::int64_t size = static_cast<std::int64_t>(parse_8digits(
+              (vs << shift_s) | (0x3030303030303030ULL & ((1ULL << shift_s) - 1ULL))));
+          p += ks;
+
+          if (*p != ']') {
+            if (*p == '.' || *p == 'e' || *p == 'E') goto slow_level;
+            return fail();
+          }
+          ++p;
+
+          levels.push_back(Level{neg ? -price : price, size});
+          ++count;
+          const char c = *p++;
+          if (c == ',') continue;
+          if (c == ']') return true;
+          return fail();
+        }
       }
-      std::uint64_t vp = load_u64(p);
-      std::uint64_t mp = nondigit_mask(vp);
-      int kp = mp ? static_cast<int>(__builtin_ctzll(mp) >> 3) : 8;
-      if (kp == 0) return false;
-      if (kp > 8) kp = 8;
-      double price = static_cast<double>(parse_8digits(pad_digits_tail(vp, kp))) * kInvPow10[8 - kp];
-      p += kp;
-      if (p < e && *p == '.') {
-        ++p;
-        const std::uint64_t vf = load_u64(p);
-        const std::uint64_t mf = nondigit_mask(vf);
-        int kf = mf ? static_cast<int>(__builtin_ctzll(mf) >> 3) : 8;
-        if (kf == 0) return false;
-        price += static_cast<double>(parse_8digits(pad_digits_tail(vf, kf))) * 1e-8;
-        p += kf;
-        while (p < e && is_digit(*p)) return false;  // >8 fraction digits: fallback
-      }
-      if (p >= e || *p != ',') return false;
+
+    slow_level:
+      p = level_start;
+      if (p >= e || *p != '[') return fail();
       ++p;
-      const std::uint64_t vs = load_u64(p);
-      const std::uint64_t ms = nondigit_mask(vs);
-      int ks = ms ? static_cast<int>(__builtin_ctzll(ms) >> 3) : 8;
-      if (ks == 0 || ks > 8) return false;
-      const double size_d =
-          static_cast<double>(parse_8digits(pad_digits_tail(vs, ks))) * kInvPow10[8 - ks];
-      p += ks;
-      if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) return false;
-      if (p >= e || *p != ']') return false;
+      double price = 0.0;
+      if (!parse_double_exact(p, e, price)) return fail();
+      if (p >= e || *p != ',') return fail();
       ++p;
-      levels.push_back(Level{neg ? -price : price, static_cast<std::int64_t>(size_d + 0.5)});
+      std::int64_t size = 0;
+      if (!parse_int_exact(p, e, size)) return fail();
+      if (p >= e || *p != ']') return fail();
+      ++p;
+      levels.push_back(Level{price, size});
       ++count;
-      if (p >= e) return false;
+      if (p >= e) return fail();
       const char c = *p++;
       if (c == ',') continue;
       if (c == ']') return true;
-      return false;
+      return fail();
     }
   }
 };
 
-bool parse_book_fast(const char* data, std::size_t len, std::size_t capacity, ParsedFrame& out) {
-  JsonScanner s{data, data + len};
-  out.clear();
-  if (!s.take('{')) return false;
-
-  std::string_view type, symbol;
-  double imbalance = 0;
-  std::int64_t ts = 0;
-  bool has_bids = false, has_asks = false, has_type = false;
-  std::size_t bids_start = 0, bids_len = 0, asks_start = 0, asks_len = 0;
-
-  if (s.take('}')) return false;
+bool parse_tick_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
+  JsonScanner s{data + 15, data + len};  // after {"type":"tick",
+  Tick t;
+  std::string_view side_s;
   while (true) {
     std::string_view key;
-    if (!s.string(key)) return false;
-    if (!s.take(':')) return false;
-    if (key == "type") {
-      if (!s.string(type)) return false;
-      has_type = true;
-      if (type != "book") return false;
-    } else if (key == "symbol") {
-      if (!s.string(symbol)) return false;
-    } else if (key == "bids") {
-      bids_start = out.levels.size();
-      if (!s.levels_array(out.levels, bids_len)) return false;
-      has_bids = true;
-    } else if (key == "asks") {
-      asks_start = out.levels.size();
-      if (!s.levels_array(out.levels, asks_len)) return false;
-      has_asks = true;
-    } else if (key == "imbalance") {
-      if (!s.number_double(imbalance)) return false;
-    } else if (key == "ts") {
-      if (!s.number_int(ts)) return false;
-    } else {
-      if (!s.skip_value()) return false;
+    if (!s.string(key) || !s.take(':')) return false;
+    switch (key.size()) {
+      case 2:
+        if (key == "ts") {
+          if (!s.number_int(t.ts)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 3:
+        if (key == "tsu") {
+          if (!s.number_int(t.tsu)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 4:
+        if (key == "size") {
+          if (!s.number_int(t.size)) return false;
+        } else if (key == "side") {
+          if (!s.string(side_s)) return false;
+        } else if (key == "exch") {
+          if (!s.string(t.exch)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 5:
+        if (key == "price") {
+          if (!s.number_double(t.price)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 6:
+        if (key == "symbol") {
+          if (!s.string(t.symbol)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default:
+        return false;
     }
     if (s.take(',')) continue;
     if (s.take('}')) break;
@@ -1010,7 +1216,243 @@ bool parse_book_fast(const char* data, std::size_t len, std::size_t capacity, Pa
   }
   s.ws();
   if (s.p != s.e) return false;
-  if (!has_type) return false;
+  t.side = side_from(side_s);
+  t.raw = std::string_view(data, len);
+  out.clear();
+  out.kind = FrameKind::Tick;
+  out.raw = t.raw;
+  out.tick = t;
+  return true;
+}
+
+bool parse_bbo_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
+  JsonScanner s{data + 14, data + len};  // after {"type":"bbo",
+  Bbo b;
+  while (true) {
+    std::string_view key;
+    if (!s.string(key) || !s.take(':')) return false;
+    switch (key.size()) {
+      case 2:
+        if (key == "ts") {
+          if (!s.number_int(b.ts)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 3:
+        if (key == "bid") {
+          if (!s.number_double(b.bid)) return false;
+        } else if (key == "ask") {
+          if (!s.number_double(b.ask)) return false;
+        } else if (key == "tsu") {
+          if (!s.number_int(b.tsu)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 6:
+        if (key == "symbol") {
+          if (!s.string(b.symbol)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 7:
+        if (key == "bidSize") {
+          if (!s.number_int(b.bid_size)) return false;
+        } else if (key == "askSize") {
+          if (!s.number_int(b.ask_size)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 8:
+        if (key == "bid_size") {
+          if (!s.number_int(b.bid_size)) return false;
+        } else if (key == "ask_size") {
+          if (!s.number_int(b.ask_size)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    if (s.take(',')) continue;
+    if (s.take('}')) break;
+    return false;
+  }
+  s.ws();
+  if (s.p != s.e) return false;
+  b.raw = std::string_view(data, len);
+  out.clear();
+  out.kind = FrameKind::Bbo;
+  out.raw = b.raw;
+  out.bbo = b;
+  return true;
+}
+
+bool parse_l3_fast(const char* data, std::size_t len, ParsedFrame& out) noexcept {
+  JsonScanner s{data + 13, data + len};  // after {"type":"l3",
+  L3Event ev;
+  std::string_view action_s, side_s;
+  std::int64_t snap_i = 0, snap_rows = 0;
+  while (true) {
+    std::string_view key;
+    if (!s.string(key) || !s.take(':')) return false;
+    switch (key.size()) {
+      case 2:
+        if (key == "ts") {
+          if (!s.number_int(ev.ts)) return false;
+        } else if (key == "ns") {
+          if (!s.number_int(ev.ns)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 3:
+        if (key == "seq") {
+          if (!s.number_int(ev.seq)) return false;
+        } else if (key == "ord") {
+          if (!s.number_int(ev.ord)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 4:
+        if (key == "side") {
+          if (!s.string(side_s)) return false;
+        } else if (key == "size") {
+          if (!s.number_int(ev.size)) return false;
+        } else if (key == "snap") {
+          if (!s.boolean(ev.snap)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 5:
+        if (key == "price") {
+          if (!s.number_double(ev.price)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 6:
+        if (key == "symbol") {
+          if (!s.string(ev.symbol)) return false;
+        } else if (key == "action") {
+          if (!s.string(action_s)) return false;
+        } else if (key == "snap_i") {
+          if (!s.number_int(snap_i)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 8:
+        if (key == "contract") {
+          if (!s.string(ev.contract)) return false;
+        } else if (key == "order_id") {
+          if (!s.string(ev.order_id)) return false;
+        } else if (key == "priority") {
+          if (!s.number_int(ev.priority)) return false;
+        } else if (key == "inferred") {
+          if (!s.boolean(ev.inferred)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 9:
+        if (key == "snap_rows") {
+          if (!s.number_int(snap_rows)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    if (s.take(',')) continue;
+    if (s.take('}')) break;
+    return false;
+  }
+  s.ws();
+  if (s.p != s.e) return false;
+  ev.action = l3_action_from(action_s);
+  ev.side = book_side_from(side_s);
+  ev.snap_i = static_cast<std::int32_t>(snap_i);
+  ev.snap_rows = static_cast<std::int32_t>(snap_rows);
+  ev.raw = std::string_view(data, len);
+  out.clear();
+  out.kind = FrameKind::L3;
+  out.raw = ev.raw;
+  out.l3 = ev;
+  return true;
+}
+
+bool parse_book_fast(const char* data, std::size_t len, ParsedFrame& out) {
+  JsonScanner s{data + 15, data + len};  // after {"type":"book",
+  out.clear();
+
+  std::string_view symbol;
+  double imbalance = 0;
+  std::int64_t ts = 0, tsu = 0;
+  bool has_bids = false, has_asks = false;
+  std::size_t bids_start = 0, bids_len = 0, asks_start = 0, asks_len = 0;
+
+  while (true) {
+    std::string_view key;
+    if (!s.string(key) || !s.take(':')) return false;
+    switch (key.size()) {
+      case 2:
+        if (key == "ts") {
+          if (!s.number_int(ts)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 3:
+        if (key == "tsu") {
+          if (!s.number_int(tsu)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 4:
+        if (key == "bids") {
+          bids_start = out.levels.size();
+          if (!s.levels_array(out.levels, bids_len)) return false;
+          has_bids = true;
+        } else if (key == "asks") {
+          asks_start = out.levels.size();
+          if (!s.levels_array(out.levels, asks_len)) return false;
+          has_asks = true;
+        } else {
+          return false;
+        }
+        break;
+      case 6:
+        if (key == "symbol") {
+          if (!s.string(symbol)) return false;
+        } else {
+          return false;
+        }
+        break;
+      case 9:
+        if (key == "imbalance") {
+          if (!s.number_double(imbalance)) return false;
+        } else {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    if (s.take(',')) continue;
+    if (s.take('}')) break;
+    return false;
+  }
+  s.ws();
+  if (s.p != s.e) return false;
 
   out.kind = FrameKind::Book;
   out.raw = std::string_view(data, len);
@@ -1023,6 +1465,7 @@ bool parse_book_fast(const char* data, std::size_t len, std::size_t capacity, Pa
   }
   out.book.imbalance = imbalance;
   out.book.ts = ts;
+  out.book.tsu = tsu;
   out.book.raw = out.raw;
   return true;
 }
@@ -1032,15 +1475,35 @@ bool parse_book_fast(const char* data, std::size_t len, std::size_t capacity, Pa
 FrameParser::FrameParser() = default;
 FrameParser::~FrameParser() = default;
 
-bool FrameParser::parse_message(char* data, std::size_t len, std::size_t capacity,
-                                const Sink& sink, std::string& error) {
-  if (len >= 16 && capacity >= len + 8 && std::memcmp(data, "{\"type\":\"book\"", 14) == 0) {
-    if (parse_book_fast(data, len, capacity, frame_)) {
-      sink(frame_);
-      return true;
+bool FrameParser::parse_message_cb(char* data, std::size_t len, std::size_t capacity,
+                                   bool (*cb)(void*, ParsedFrame&), void* ctx,
+                                   std::string& error) {
+  if (len >= 14 && data[0] == '{' && std::memcmp(data, "{\"type\":\"", 9) == 0) {
+    const char c10 = data[10];
+    if (c10 == 'i' && len >= 16 && std::memcmp(data + 9, "tick\",", 6) == 0) {
+      if (parse_tick_fast(data, len, frame_)) {
+        cb(ctx, frame_);
+        return true;
+      }
+    } else if (c10 == 'b' && len >= 15 && std::memcmp(data + 9, "bbo\",", 5) == 0) {
+      if (parse_bbo_fast(data, len, frame_)) {
+        cb(ctx, frame_);
+        return true;
+      }
+    } else if (c10 == '3' && len >= 14 && std::memcmp(data + 9, "l3\",", 4) == 0) {
+      if (parse_l3_fast(data, len, frame_)) {
+        cb(ctx, frame_);
+        return true;
+      }
+    } else if (c10 == 'o' && len >= 16 && std::memcmp(data + 9, "book\",", 6) == 0) {
+      if (parse_book_fast(data, len, frame_)) {
+        cb(ctx, frame_);
+        return true;
+      }
+      if (!frame_.levels.empty()) frame_.levels.clear();
     }
-    frame_.clear();
   }
+
   document doc;
   if (auto e = parser_.iterate(data, len, capacity).get(doc); e != simdjson::SUCCESS) {
     error = simdjson::error_message(e);
@@ -1061,7 +1524,7 @@ bool FrameParser::parse_message(char* data, std::size_t len, std::size_t capacit
       error = "malformed frame object";
       return false;
     }
-    sink(frame_);
+    cb(ctx, frame_);
     return true;
   }
   if (t == json_type::array) {
@@ -1085,7 +1548,7 @@ bool FrameParser::parse_message(char* data, std::size_t len, std::size_t capacit
         error = "malformed frame object";
         return false;
       }
-      sink(frame_);
+      if (!cb(ctx, frame_)) return true;  // caller requested early stop (not a parse error)
     }
     return true;
   }

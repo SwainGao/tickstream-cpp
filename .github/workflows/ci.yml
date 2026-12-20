@@ -19,6 +19,41 @@ jobs:
       - name: Configure and test (${{ matrix.mode }})
         run: ./tools/verify.sh ${{ matrix.mode }}
 
+  install-and-toggles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev libssl-dev libcurl4-openssl-dev ninja-build
+      - name: Install package and verify double find_package
+        run: |
+          cmake -S . -B build-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release -DTS_BUILD_TESTS=OFF -DTS_BUILD_BENCHMARKS=OFF -DTS_BUILD_EXAMPLES=OFF
+          cmake --build build-pkg -j
+          cmake --install build-pkg --prefix "$PWD/build-prefix"
+          mkdir -p build-consumer
+          cat > build-consumer/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(consumer LANGUAGES CXX)
+          find_package(tickstream CONFIG REQUIRED)
+          find_package(tickstream CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE tickstream::tickstream)
+          EOF
+          cat > build-consumer/main.cpp << 'EOF'
+          #include <tickstream/version.hpp>
+          int main() { return tickstream::version() ? 0 : 1; }
+          EOF
+          cmake -S build-consumer -B build-consumer/out -G Ninja -DCMAKE_PREFIX_PATH="$PWD/build-prefix"
+          cmake --build build-consumer/out -j
+      - name: Verify component toggles
+        run: |
+          cmake -S . -B build-no-stream -G Ninja -DTS_BUILD_STREAM=OFF -DTS_BUILD_BENCHMARKS=OFF -DTS_BUILD_EXAMPLES=OFF
+          cmake --build build-no-stream -j
+          ctest --test-dir build-no-stream --output-on-failure
+          cmake -S . -B build-no-rest -G Ninja -DTS_BUILD_REST=OFF -DTS_BUILD_BENCHMARKS=OFF -DTS_BUILD_EXAMPLES=OFF
+          cmake --build build-no-rest -j
+          ctest --test-dir build-no-rest --output-on-failure
+
   bench:
     runs-on: ubuntu-latest
     steps:

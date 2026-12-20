@@ -48,8 +48,8 @@ inline std::optional<Channel> channel_from_wire(std::string_view s) noexcept {
 // ---------------------------------------------------------------------------
 
 enum class Side : std::uint8_t { Buy, Sell, Unknown };
-enum class BookSide : std::uint8_t { Bid, Ask };
-enum class L3Action : std::uint8_t { New, Change, Delete };
+enum class BookSide : std::uint8_t { Bid, Ask, Unknown };
+enum class L3Action : std::uint8_t { New, Change, Delete, Unknown };
 enum class TradeAt : std::uint8_t { Ask, Bid, Mid, None };
 
 // ---------------------------------------------------------------------------
@@ -66,8 +66,11 @@ struct Tick {
   std::int64_t size = 0;
   Side side = Side::Unknown;
   std::string_view exch;
-  std::int64_t ts = 0;   // Unix seconds (exchange)
-  std::int64_t tsu = 0;  // Unix microseconds (exchange)
+  std::int64_t ts = 0;          // Unix seconds (exchange)
+  std::int64_t tsu = 0;         // Unix microseconds (exchange)
+  /// Local receive timestamp in nanoseconds from CLOCK_MONOTONIC
+  /// (std::chrono::steady_clock, NOT Unix epoch wall clock), captured before parsing.
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -81,6 +84,8 @@ struct Bbo {
   std::int64_t ask_size = 0;
   std::int64_t ts = 0;
   std::int64_t tsu = 0;
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -97,6 +102,9 @@ struct BookFrame {
   std::span<const Level> asks;
   double imbalance = 0.0;
   std::int64_t ts = 0;
+  std::int64_t tsu = 0;
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -108,17 +116,19 @@ struct L3Event {
   std::string_view order_id;
   L3Action action = L3Action::New;
   BookSide side = BookSide::Bid;
+  bool snap = false;
+  bool inferred = false;
+  std::int32_t snap_i = 0;
+  std::int32_t snap_rows = 0;
   double price = 0.0;
   std::int64_t size = 0;
   std::int64_t priority = 0;
   std::int64_t seq = 0;
   std::int64_t ord = 0;
-  bool snap = false;
-  std::int32_t snap_i = 0;
-  std::int32_t snap_rows = 0;
-  bool inferred = false;
-  std::int64_t ts = 0;  // Unix seconds
-  std::int64_t ns = 0;  // nanoseconds within `ts`
+  std::int64_t ts = 0;          // Unix seconds
+  std::int64_t ns = 0;          // nanoseconds within `ts`
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -153,6 +163,8 @@ struct OptionChainSnapshot {
   std::string_view symbol;
   std::uint32_t count = 0;
   std::span<const OptionChainRow> rows;
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -176,14 +188,19 @@ struct OptionTrade {
   std::int32_t exchange = 0;
   std::int32_t condition = 0;
   std::int64_t seq = 0;
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
 
-/// `flash` channel: flagged flash liquidity. Only `symbol` is documented by
-/// field name; everything else is reachable through raw_json().
+/// `flash` channel: flagged flash liquidity.
 struct FlashEvent {
   std::string_view symbol;
+  double price = 0.0;
+  std::int64_t size = 0;
+  /// Local receive timestamp (CLOCK_MONOTONIC / steady_clock ns, NOT Unix epoch).
+  std::int64_t recv_ts_ns = 0;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -219,6 +236,7 @@ struct Welcome {
   WelcomeFutures futures;
   bool has_options = false;
   WelcomeOptions options;
+  std::span<const std::string_view> capabilities;
   std::span<const std::string_view> subscribed;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
@@ -251,6 +269,8 @@ struct Warning {
 struct StreamError {
   std::string_view code;
   std::string_view message;
+  std::string_view symbol;
+  std::string_view requires_plan;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -269,8 +289,9 @@ struct ConnectionEvent {
   Phase phase = Phase::Connecting;
   bool resumed = false;       // true when this Connected follows a reconnect
   std::uint32_t attempt = 0;  // connection attempt counter (1-based)
-  /// Set on Disconnected (0 when unknown: server close frames do not expose
-  /// their code through Beast). `reason` is valid only during the callback.
+  /// Set on Disconnected from the WebSocket close frame (`ws.reason().code` and
+  /// `ws.reason().reason` when present; `0` on abnormal close or `close_code::none`).
+  /// `reason` is valid only during the callback.
   int close_code = 0;
   std::string_view reason;
 };
@@ -284,6 +305,10 @@ struct StreamStats {
   std::uint64_t reconnects = 0;
   std::uint64_t lag_warnings = 0;
   std::uint64_t unknown_frames = 0;
+  std::uint64_t write_queue_overflows = 0;
+  std::uint64_t liveness_timeouts = 0;
+  std::int64_t last_rtt_ns = 0;
+  std::uint64_t max_frame_bytes = 0;
   /// Frames per Channel enum value (0..5: ticks, book, l3, options, option_trades, flash).
   std::uint64_t channel_frames[6] = {};
 };

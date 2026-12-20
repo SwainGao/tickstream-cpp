@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -36,7 +37,9 @@ class LocalServer {
 
   ~LocalServer() {
     stop_ = true;
-    thread_.join();
+    beast::error_code ec;
+    acceptor_.close(ec);
+    if (thread_.joinable()) thread_.join();
   }
 
   std::uint16_t port() const { return port_; }
@@ -82,10 +85,6 @@ class LocalServer {
         std::string msg(static_cast<const char*>(buf.data().data()), buf.size());
         record(msg);
         subs.push_back(msg);
-        if ((msg.find("ticks") != std::string::npos && subs.size() == 2) ||
-            (msg.find("book") != std::string::npos && subs.size() == 2)) {
-        }
-        // Keep reading until both channels are subscribed.
         if (subs.size() == 2) break;
       }
       send_text(ws, R"({"type":"tick","symbol":"ES","price":5283.25,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})");
@@ -281,6 +280,17 @@ TEST(StreamClientIntegration, RttProbeRoundTrip) {
       }
     }
   });
+  struct ServerJoinGuard {
+    tcp::acceptor& acc;
+    std::atomic<bool>& stop_flag;
+    std::thread& th;
+    ~ServerJoinGuard() {
+      stop_flag = true;
+      beast::error_code ec;
+      acc.close(ec);
+      if (th.joinable()) th.join();
+    }
+  } join_guard{acceptor, stop, server};
 
   tickstream::StreamConfig cfg;
   cfg.api_key = "sk_test_key";
@@ -310,9 +320,5 @@ TEST(StreamClientIntegration, RttProbeRoundTrip) {
     EXPECT_GE(last_rtt, 0);
   }
   client.stop();
-  stop = true;
-  // Unblock the server's blocking read by closing the acceptor's last socket is
-  // not possible directly; the client socket is already closed so read returns.
-  server.join();
   EXPECT_TRUE(served);
 }

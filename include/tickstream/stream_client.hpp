@@ -29,12 +29,24 @@ struct StreamConfig {
   std::chrono::milliseconds reconnect_max_backoff{30000};
   /// Fraction (0..1) of random jitter subtracted from a reconnect delay.
   double reconnect_jitter = 0.0;
-  /// Period of the client-initiated RTT probe ({"op":"ping","id":N}).
+  /// Period of the client-initiated RTT probe ({"op":"ping","id":N}). 0 disables.
   std::chrono::milliseconds ping_interval{5000};
   bool auto_pong = true;
   /// Maximum time without any received frame before the connection is treated
   /// as dead and reconnected. 0 disables the check.
   std::chrono::milliseconds liveness_timeout{45000};
+  /// Timeout covering DNS resolve, TCP connect, TLS handshake and WS upgrade. 0 disables.
+  std::chrono::milliseconds connect_timeout{10000};
+  /// Enable TCP_NODELAY on the streaming socket.
+  bool tcp_nodelay = true;
+  /// Optional SO_RCVBUF size in bytes (0 leaves the OS default).
+  int recv_buffer_bytes = 0;
+  /// Optional Linux CPU core to pin the I/O thread to (-1 leaves unpinned).
+  int io_cpu_core = -1;
+  /// Optional Linux thread name for the I/O thread (truncated to 15 chars).
+  std::string io_thread_name;
+  /// Capture local CLOCK_MONOTONIC receive timestamp (steady_clock ns) before parsing.
+  bool capture_recv_ts = true;
   /// Upper bound on queued outbound control frames; exceeding it drops the
   /// connection (the reconnect re-subscribes desired state).
   std::uint32_t max_pending_writes = 1024;
@@ -79,6 +91,8 @@ struct StreamHandlers {
   std::function<void(const StreamError&)> on_error;
   std::function<void(const Pong&)> on_pong;
   std::function<void(const ConnectionEvent&)> on_connection;
+  /// Invoked for valid JSON frames whose `type` is not recognized.
+  std::function<void(std::string_view raw)> on_unknown;
 };
 
 /// Handle to one subscription; invalid when its `valid()` is false.
@@ -109,6 +123,8 @@ class StreamClient {
   ~StreamClient();
   StreamClient(const StreamClient&) = delete;
   StreamClient& operator=(const StreamClient&) = delete;
+  StreamClient(StreamClient&&) noexcept;
+  StreamClient& operator=(StreamClient&&) noexcept;
 
   /// Starts the I/O thread and begins connecting. Non-blocking.
   void start();

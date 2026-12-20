@@ -30,6 +30,8 @@ using tickstream::detail::StreamEngine;
 
 const std::string kTick =
     R"({"type":"tick","symbol":"ES","price":5283.25,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})";
+const std::string kL3 =
+    R"({"type":"l3","symbol":"NQ","contract":"NQZ6","order_id":"7412998336104","action":"new","side":"bid","price":23481.25,"size":3,"priority":110934567812,"seq":0,"ord":1789775234000188,"snap":false,"snap_i":0,"snap_rows":0,"inferred":false,"ts":1753900800,"ns":412903771})";
 
 std::string make_book(int levels) {
   std::string json = R"({"type":"book","symbol":"ES","bids":[)";
@@ -66,7 +68,8 @@ struct Stats {
 };
 
 template <typename Fn>
-Stats measure(int iterations, Fn&& fn) {
+Stats measure(int iterations, Fn&& fn, int warmup = 2000) {
+  for (int i = 0; i < warmup; ++i) fn();
   Stats s;
   s.samples.reserve(static_cast<std::size_t>(iterations));
   for (int i = 0; i < iterations; ++i) {
@@ -185,6 +188,31 @@ int main() {
     Stats s = measure(n, [&] { engine.on_text(msg); });
     (void)levels;
     check("e2e_book400", s, 20000, 100000, true);
+  }
+
+  // --- StreamEngine end-to-end: L3 frame ----------------------------------------
+  {
+    StreamConfig cfg;
+    cfg.api_key = "sk_test_key";
+    volatile double p = 0;
+    EngineHooks hooks;
+    hooks.send = [](std::string_view) {};
+    hooks.connect = [] {};
+    hooks.schedule_connect = [](std::chrono::milliseconds) {};
+    hooks.schedule_ping = [](std::chrono::milliseconds) {};
+    hooks.now = [] { return Clock::now(); };
+    hooks.on_connection = [](const tickstream::ConnectionEvent&) {};
+    hooks.on_frame = [&](ParsedFrame& f) {
+      if (f.kind == FrameKind::L3) p = f.l3.price;
+    };
+    hooks.on_error = [](const tickstream::StreamError&) {};
+    StreamEngine engine(cfg, std::move(hooks));
+    engine.start();
+    engine.on_opened();
+    std::string_view msg = kL3;
+    Stats s = measure(300000, [&] { engine.on_text(msg); });
+    (void)p;
+    check("e2e_l3", s, 20000, 100000, true);
   }
 
   return 0;

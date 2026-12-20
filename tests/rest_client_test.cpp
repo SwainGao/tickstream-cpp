@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -399,7 +401,7 @@ TEST_F(RestClientTest, RestMetaFromHeaders) {
 }
 
 TEST_F(RestClientTest, TransportErrorPropagates) {
-  reply_failure(Error{ErrorCategory::Transport, 0, "network_error", "connection refused", "", std::nullopt});
+  reply_failure(Error{ErrorCategory::Transport, 0, "network_error", "connection refused", "", std::nullopt, {}});
   auto client = make_client();
   auto res = client.get_quote("ES");
   ASSERT_FALSE(res.ok());
@@ -408,7 +410,7 @@ TEST_F(RestClientTest, TransportErrorPropagates) {
 }
 
 TEST_F(RestClientTest, TimeoutPropagates) {
-  reply_failure(Error{ErrorCategory::Timeout, 0, "timeout", "curl timeout", "", std::nullopt});
+  reply_failure(Error{ErrorCategory::Timeout, 0, "timeout", "curl timeout", "", std::nullopt, {}});
   auto client = make_client();
   auto res = client.get_symbols();
   ASSERT_FALSE(res.ok());
@@ -523,6 +525,163 @@ TEST_F(RestClientTest, RawBodyPreservedOnSuccess) {
   auto res = client.get_quote("ES");
   ASSERT_TRUE(res.ok());
   EXPECT_EQ(res.value().raw_json(), body);
+}
+
+TEST_F(RestClientTest, Non2xx301IsApiError) {
+  reply(301, R"({"redirect":"/v1/options"})");
+  auto client = make_client();
+  auto res = client.get_quote("ES");
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(res.error().category, ErrorCategory::Api);
+  EXPECT_EQ(res.error().http_status, 301);
+}
+
+TEST_F(RestClientTest, NonObjectRootReturnsParseError) {
+  reply(200, "null");
+  auto client = make_client();
+  auto res = client.get_quote("ES");
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(res.error().category, ErrorCategory::Parse);
+
+  reply(200, "[]");
+  auto res2 = client.get_symbols();
+  ASSERT_FALSE(res2.ok());
+  EXPECT_EQ(res2.error().category, ErrorCategory::Parse);
+}
+
+TEST_F(RestClientTest, ConfigValidationAndMetricsWithoutKey) {
+  const char* saved = std::getenv("TICKSTREAM_API_KEY");
+  std::string saved_val = saved ? saved : "";
+  unsetenv("TICKSTREAM_API_KEY");
+
+  RestConfig cfg;  // empty key
+  RestClient client(cfg, transport_);
+  auto q = client.get_quote("ES");
+  ASSERT_FALSE(q.ok());
+  EXPECT_EQ(q.error().category, ErrorCategory::Config);
+
+  // Public metrics endpoint still works without API key.
+  reply_fixture("metrics.json");
+  auto m = client.get_metrics();
+  ASSERT_TRUE(m.ok()) << m.error().message;
+
+  RestConfig crlf;
+  crlf.api_key = "sk_bad\r\nX-Injected: 1";
+  RestClient bad_client(crlf, transport_);
+  auto q2 = bad_client.get_quote("ES");
+  ASSERT_FALSE(q2.ok());
+  EXPECT_EQ(q2.error().category, ErrorCategory::Config);
+
+  if (saved) setenv("TICKSTREAM_API_KEY", saved_val.c_str(), 1);
+}
+
+TEST_F(RestClientTest, InvalidOptionRequestIsConfigError) {
+  auto client = make_client();
+  OptionQuery q;
+  q.symbol = "QQQ";
+  auto res = client.get_option_rows(static_cast<OptionRequest>(999), q);
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(res.error().category, ErrorCategory::Config);
+  EXPECT_TRUE(transport_->requests.empty());
+}
+
+TEST_F(RestClientTest, TimeoutRetriedOnGetButPostNeverRetried) {
+  int get_calls = 0;
+  transport_->handler = [&](const HttpRequest&) -> Result<Reply> {
+    ++get_calls;
+    if (get_calls == 1) {
+      return Error{ErrorCategory::Timeout, 0, "timeout", "timed out", "", std::nullopt, {}};
+    }
+    return Reply{200, {}, read_fixture("quote.json")};
+  };
+  RestConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.max_retries = 2;
+  cfg.retry_delay = std::chrono::milliseconds(1);
+  RestClient client(cfg, transport_);
+  auto res = client.get_quote("ES");
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(get_calls, 2);
+
+  int post_calls = 0;
+  transport_->handler = [&](const HttpRequest& req) -> Result<Reply> {
+    EXPECT_EQ(req.method, "POST");
+    EXPECT_EQ(req.body, R"({"symbol":"ES"})");
+    ++post_calls;
+    return Reply{503, {}, "busy"};
+  };
+  auto pres = client.post_raw("/exec/order", R"({"symbol":"ES"})");
+  ASSERT_FALSE(pres.ok());
+  EXPECT_EQ(post_calls, 1);  // POST MUST NEVER auto-retry
+}
+
+TEST_F(RestClientTest, IsGatedHelper) {
+  reply(403, read_fixture("errors.json"));
+  auto client = make_client();
+  OptionQuery q;
+  q.symbol = "QQQ";
+  auto res = client.get_option_rows(OptionRequest::TradeQuote, q);
+  ASSERT_FALSE(res.ok());
+  EXPECT_TRUE(res.error().is_gated());
+
+  reply(403, read_fixture("err_options_plan_required.json"));
+  auto res2 = client.get_quote("ES");
+  ASSERT_FALSE(res2.ok());
+  EXPECT_TRUE(res2.error().is_gated());
+}
+
+TEST_F(RestClientTest, RowPreserves64BitIntegersAndCompatAccessors) {
+  reply(200, R"({"response":[{"contract":{"symbol":"QQQ","expiration":"2026-10-16","strike":600,"right":"CALL"},"data":[{"seq":9007199254740993,"flag":1,"price":12.5}]}]})");
+  auto client = make_client();
+  OptionQuery q;
+  q.symbol = "QQQ";
+  auto res = client.get_option_rows(OptionRequest::Trade, q);
+  ASSERT_TRUE(res.ok());
+  const Row& row = res.value().contracts[0].data[0];
+  ASSERT_TRUE(row.integer("seq").has_value());
+  EXPECT_EQ(*row.integer("seq"), 9007199254740993LL);
+  ASSERT_TRUE(row.number("seq").has_value());
+  EXPECT_TRUE(row.boolean("flag"));
+  ASSERT_TRUE(row.number("flag").has_value());
+  EXPECT_EQ(*row.number("flag"), 1.0);
+}
+
+TEST_F(RestClientTest, NewOptionRequestWireNamesAndL3Limit) {
+  EXPECT_EQ(std::string(option_request_wire_name(OptionRequest::GreeksFirstOrder)),
+            "greeks_first_order");
+  EXPECT_EQ(std::string(option_request_wire_name(OptionRequest::GreeksSecondOrder)),
+            "greeks_second_order");
+  EXPECT_EQ(std::string(option_request_wire_name(OptionRequest::GreeksThirdOrder)),
+            "greeks_third_order");
+
+  reply_fixture("l3_rows.json");
+  auto client = make_client();
+  L3Query q;
+  q.symbol = "NQ";
+  q.limit = 50;
+  auto res = client.get_l3(q);
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(transport_->requests.back().url,
+            "https://api.tick-stream.xyz/v1/l3?symbol=NQ&limit=50");
+}
+
+TEST_F(RestClientTest, HistoryClampedSyncedWithBodyAndHeader) {
+  reply(200, R"({"symbol":"NQ","count":0,"truncated":false,"history_clamped":true,"ticks":[]})");
+  auto client = make_client();
+  HistoryQuery q;
+  q.symbol = "NQ";
+  auto res = client.get_history_ticks(q);
+  ASSERT_TRUE(res.ok());
+  EXPECT_TRUE(res.value().history_clamped);
+  EXPECT_TRUE(res.value().meta.history_clamped);
+}
+
+TEST_F(RestClientTest, StrictRetryAfterRejectsTrailingJunk) {
+  reply(503, read_fixture("error_history_busy.json"), {{"retry-after", "17abc"}});
+  auto client = make_client();
+  auto res = client.get_quote("ES");
+  ASSERT_FALSE(res.ok());
+  EXPECT_FALSE(res.error().retry_after_seconds.has_value());
 }
 
 }  // namespace

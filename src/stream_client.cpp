@@ -1,22 +1,31 @@
 #include "tickstream/stream_client.hpp"
 
 #include <atomic>
-#include <cctype>
-#include <cstdlib>
-#include <memory>
-#include <span>
-#include <type_traits>
-#include <vector>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
@@ -28,6 +37,7 @@
 
 #include "stream_engine.hpp"
 #include "tickstream/version.hpp"
+#include "util.hpp"
 
 namespace tickstream::detail {
 namespace {
@@ -38,32 +48,57 @@ namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 namespace ssl = boost::asio::ssl;
 
-std::string url_encode(std::string_view s) {
-  static const char* kHex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-      out.push_back(static_cast<char>(c));
-    } else {
-      out.push_back('%');
-      out.push_back(kHex[c >> 4]);
-      out.push_back(kHex[c & 0x0f]);
-    }
-  }
-  return out;
+std::int64_t steady_clock_ns() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
-std::string upper_ascii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  return out;
+std::uint64_t random_seed(const void* self) {
+  std::uint64_t s =
+      static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+  s ^= reinterpret_cast<std::uintptr_t>(self) * 0x9e3779b97f4a7c15ULL;
+  try {
+    std::random_device rd;
+    s ^= (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+  } catch (...) {
+  }
+  return s ? s : 0x9e3779b97f4a7c15ULL;
+}
+
+void apply_thread_tuning(const StreamConfig& cfg) {
+#if defined(__linux__)
+  if (!cfg.io_thread_name.empty()) {
+    char name[16] = {};
+    const std::size_t n = std::min<std::size_t>(cfg.io_thread_name.size(), 15);
+    std::memcpy(name, cfg.io_thread_name.data(), n);
+    (void)pthread_setname_np(pthread_self(), name);
+  }
+  if (cfg.io_cpu_core >= 0 && cfg.io_cpu_core < CPU_SETSIZE) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cfg.io_cpu_core, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  }
+#else
+  (void)cfg;
+#endif
+}
+
+// Ex data slot used by OpenSSL's new-session callback for TLS 1.3 resumption.
+int ssl_client_ex_index() {
+  static const int idx =
+      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  return idx;
 }
 
 }  // namespace
 
 class StreamClientImpl {
  public:
+  using PlainWs = websocket::stream<beast::tcp_stream>;
+  using TlsWs = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
+
   StreamClientImpl(StreamConfig config, StreamHandlers handlers)
       : cfg_(std::move(config)), handlers_(std::move(handlers)) {
     if (cfg_.api_key.empty()) {
@@ -72,6 +107,12 @@ class StreamClientImpl {
     }
     ssl_ctx_.set_default_verify_paths();
     ssl_ctx_.set_verify_mode(ssl::verify_peer);
+    // Client-side TLS session cache (handles TLS 1.3 post-handshake NewSessionTicket).
+    SSL_CTX* raw_ctx = ssl_ctx_.native_handle();
+    SSL_CTX_set_ex_data(raw_ctx, ssl_client_ex_index(), this);
+    SSL_CTX_set_session_cache_mode(
+        raw_ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+    SSL_CTX_sess_set_new_cb(raw_ctx, &StreamClientImpl::on_new_ssl_session);
     ca_error_.clear();
     if (!cfg_.ca_file.empty()) {
       boost::system::error_code ec;
@@ -80,10 +121,15 @@ class StreamClientImpl {
     }
   }
 
-  ~StreamClientImpl() { stop(); }
+  ~StreamClientImpl() {
+    stop();
+    if (cached_session_) {
+      SSL_SESSION_free(cached_session_);
+      cached_session_ = nullptr;
+    }
+  }
 
   void start() {
-    if (thread_.joinable()) return;  // already running
     if (!ca_error_.empty()) {
       report_config_error(ca_error_);
       return;
@@ -92,32 +138,67 @@ class StreamClientImpl {
       report_config_error("missing api_key (and TICKSTREAM_API_KEY is not set)");
       return;
     }
-    if (stopped_) {
-      io_.restart();
-      stopped_ = false;
-      published_stats_ = StreamStats{};
-      write_queue_.clear();
-      write_in_progress_ = false;
+
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
+    if (thread_.joinable()) {
+      if (active_session_.load(std::memory_order_acquire) != 0) return;  // already running
+      // Reap an exiting thread from a prior callback-initiated stop().
+      thread_.join();
     }
-    engine_ = std::make_unique<StreamEngine>(cfg_, make_hooks());
-    asio::post(io_, [this] { engine_->start(); });
-    thread_ = std::thread([this] {
-      io_thread_id_ = std::this_thread::get_id();
-      io_.run();
-      io_thread_id_ = std::thread::id{};
+
+    if (need_restart_) {
+      io_.restart();
+      need_restart_ = false;
+    }
+    work_.emplace(asio::make_work_guard(io_));
+    stopped_ = false;
+    active_conn_.reset();
+    stats_.reset();
+    const std::uint64_t sid = ++session_gen_;
+    current_session_ = sid;
+    active_session_.store(sid, std::memory_order_release);
+
+    engine_ = std::make_unique<StreamEngine>(cfg_, make_hooks(), &stats_);
+    engine_->set_rng_seed(random_seed(this));
+    asio::post(io_, [this, sid] {
+      if (stopped_ || sid != current_session_ || !engine_) return;
+      engine_->start();
+    });
+    thread_ = std::thread([this, sid] {
+      struct IoScopeGuard {
+        StreamClientImpl* prev;
+        explicit IoScopeGuard(StreamClientImpl* self) : prev(current_io_client()) {
+          current_io_client() = self;
+        }
+        ~IoScopeGuard() { current_io_client() = prev; }
+      } guard(this);
+
+      apply_thread_tuning(cfg_);
+      try {
+        io_.run();
+      } catch (const std::exception& e) {
+        on_handler_exception(e.what());
+      } catch (...) {
+        on_handler_exception("unknown io_context exception");
+      }
+      std::uint64_t expected = sid;
+      active_session_.compare_exchange_strong(expected, 0, std::memory_order_release);
     });
   }
 
   SubscriptionId subscribe(Channel channel, std::span<const std::string_view> symbols) {
+    if (channel_wire_name(channel).empty()) return SubscriptionId();
+    const std::uint64_t sid = active_session_.load(std::memory_order_acquire);
+    if (sid == 0) return SubscriptionId();
     std::vector<std::string> owned;
     owned.reserve(symbols.size());
     for (std::string_view s : symbols) {
-      if (!s.empty()) owned.push_back(upper_ascii(s));
+      if (!s.empty()) owned.push_back(to_upper_ascii(s));
     }
-    if (owned.empty() || !thread_.joinable()) return SubscriptionId();
+    if (owned.empty()) return SubscriptionId();
     const std::uint64_t id = ++next_sub_id_;
-    asio::post(io_, [this, id, channel, owned = std::move(owned)] {
-      if (!engine_) return;
+    asio::post(io_, [this, sid, id, channel, owned = std::move(owned)] {
+      if (stopped_ || sid != current_session_ || !engine_) return;
       std::vector<std::string_view> views;
       views.reserve(owned.size());
       for (const auto& s : owned) views.push_back(s);
@@ -127,57 +208,101 @@ class StreamClientImpl {
   }
 
   void unsubscribe(SubscriptionId id) {
-    if (!id.valid() || !thread_.joinable()) return;
-    asio::post(io_, [this, id] {
-      if (engine_) engine_->unsubscribe(id);
+    if (!id.valid()) return;
+    const std::uint64_t sid = active_session_.load(std::memory_order_acquire);
+    if (sid == 0) return;
+    asio::post(io_, [this, sid, id] {
+      if (stopped_ || sid != current_session_ || !engine_) return;
+      engine_->unsubscribe(id);
     });
   }
 
   void stop() {
-    if (!thread_.joinable()) return;
-    if (std::this_thread::get_id() == io_thread_id_) {
-      // Called from inside a handler on the I/O thread: request shutdown without
-      // joining ourselves; the thread exits once the handler returns.
+    if (current_io_client() == this) {
+      // Called from inside a handler on the I/O thread: request shutdown
+      // without touching lifecycle_mu_ or joining ourselves.
+      active_session_.store(0, std::memory_order_release);
       begin_shutdown();
       return;
     }
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
+    if (!thread_.joinable()) return;
+    active_session_.store(0, std::memory_order_release);
     asio::post(io_, [this] { begin_shutdown(); });
     thread_.join();
   }
 
-  StreamStats stats() const {
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    return published_stats_;
-  }
+  StreamStats stats() const { return stats_.snapshot(); }
 
  private:
+  struct Connection : std::enable_shared_from_this<Connection> {
+    std::uint64_t id = 0;
+    tcp::resolver resolver;
+    std::unique_ptr<PlainWs> plain;
+    std::unique_ptr<TlsWs> tls;
+    beast::flat_buffer read_buf;
+    std::deque<std::string> write_queue;
+    bool write_in_progress = false;
+
+    Connection(std::uint64_t conn_id, asio::io_context& io) : id(conn_id), resolver(io) {
+      read_buf.reserve(65536);
+    }
+  };
+
+  static StreamClientImpl*& current_io_client() noexcept {
+    thread_local StreamClientImpl* self = nullptr;
+    return self;
+  }
+
+  static int on_new_ssl_session(SSL* ssl, SSL_SESSION* session) {
+    SSL_CTX* ctx = SSL_get_SSL_CTX(ssl);
+    auto* self =
+        ctx ? static_cast<StreamClientImpl*>(SSL_CTX_get_ex_data(ctx, ssl_client_ex_index()))
+            : nullptr;
+    if (!self) return 0;
+    if (self->cached_session_) SSL_SESSION_free(self->cached_session_);
+    self->cached_session_ = session;
+    return 1;  // ownership transferred to StreamClientImpl
+  }
+
   EngineHooks make_hooks() {
     EngineHooks hooks;
     hooks.send = [this](std::string_view frame) { send_frame(frame); };
     hooks.connect = [this] { connect_now(); };
     hooks.schedule_connect = [this](std::chrono::milliseconds delay) {
+      const std::uint64_t sid = current_session_;
       reconnect_timer_.expires_after(delay);
-      reconnect_timer_.async_wait([this](beast::error_code ec) {
-        if (!ec && engine_) engine_->on_connect_due();
+      reconnect_timer_.async_wait([this, sid](beast::error_code ec) {
+        if (!ec && !stopped_ && sid == current_session_ && engine_) engine_->on_connect_due();
       });
     };
     hooks.schedule_ping = [this](std::chrono::milliseconds delay) {
+      const std::uint64_t cid = active_conn_ ? active_conn_->id : 0;
       ping_timer_.expires_after(delay);
-      ping_timer_.async_wait([this](beast::error_code ec) {
-        if (!ec && engine_) engine_->on_ping_due();
+      ping_timer_.async_wait([this, cid](beast::error_code ec) {
+        if (!ec && !stopped_ && active_conn_ && active_conn_->id == cid && engine_) {
+          engine_->on_ping_due();
+        }
       });
     };
     hooks.schedule_liveness = [this](std::chrono::milliseconds delay) {
+      const std::uint64_t cid = active_conn_ ? active_conn_->id : 0;
       liveness_timer_.expires_after(delay);
-      liveness_timer_.async_wait([this](beast::error_code ec) {
-        if (!ec && engine_) engine_->on_liveness_due();
+      liveness_timer_.async_wait([this, cid](beast::error_code ec) {
+        if (!ec && !stopped_ && active_conn_ && active_conn_->id == cid && engine_) {
+          engine_->on_liveness_due();
+        }
       });
     };
     hooks.close_transport = [this] { close_transport(); };
     hooks.now = [] { return std::chrono::steady_clock::now(); };
-    hooks.on_connection = [this](const ConnectionEvent& ev) { invoke([&] { call_handler(handlers_.on_connection, ev); }); };
+    hooks.on_connection = [this](const ConnectionEvent& ev) {
+      invoke([&] { call_handler(handlers_.on_connection, ev); });
+    };
     hooks.on_frame = [this](ParsedFrame& frame) { dispatch_frame(frame); };
-    hooks.on_error = [this](const StreamError& err) { invoke([&] { call_handler(handlers_.on_error, err); }); };
+    hooks.on_error = [this](const StreamError& err) {
+      invoke([&] { call_handler(handlers_.on_error, err); });
+    };
     return hooks;
   }
 
@@ -231,8 +356,11 @@ class StreamClientImpl {
       case FrameKind::Warning: call_handler(handlers_.on_warning, f.warning); break;
       case FrameKind::Error: call_handler(handlers_.on_error, f.error); break;
       case FrameKind::Pong: call_handler(handlers_.on_pong, f.pong); break;
+      case FrameKind::Unknown:
+        if (handlers_.on_unknown) call_handler(handlers_.on_unknown, f.raw);
+        break;
       case FrameKind::Ping:
-      case FrameKind::Unknown: break;
+        break;
     }
   }
 
@@ -250,145 +378,201 @@ class StreamClientImpl {
 
   void begin_shutdown() {
     stopped_ = true;
+    need_restart_ = true;
     if (engine_) engine_->stop();
     reconnect_timer_.cancel();
-    ping_timer_.cancel();
-    liveness_timer_.cancel();
     close_transport();
     work_.reset();
   }
 
-  void publish_stats() {
-    if (!engine_) return;
-    std::lock_guard<std::mutex> lock(stats_mu_);
-    published_stats_ = engine_->stats();
-  }
-
   // -------------------------------------------------------------------------
-  // WebSocket transport
+  // WebSocket transport (shared_ptr<Connection> lifetime; zero UAF)
   // -------------------------------------------------------------------------
-
-  using PlainWs = websocket::stream<beast::tcp_stream>;
-  using TlsWs = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
 
   void connect_now() {
     if (stopped_ || !engine_) return;
+    close_transport();
+    auto conn = std::make_shared<Connection>(++next_conn_id_, io_);
+    active_conn_ = conn;
+
     const StreamConfig& cfg = engine_->config();
+    if (cfg.connect_timeout.count() > 0) {
+      connect_timer_.expires_after(cfg.connect_timeout);
+      connect_timer_.async_wait([this, conn](beast::error_code ec) {
+        if (!ec && !stopped_ && conn == active_conn_) {
+          handle_connect_failed(conn, "connect_timeout");
+        }
+      });
+    }
+
     if (cfg.tls) {
-      tls_ = std::make_unique<TlsWs>(io_, ssl_ctx_);
-      start_connect(*tls_);
+      conn->tls = std::make_unique<TlsWs>(io_, ssl_ctx_);
+      start_connect(conn, *conn->tls);
     } else {
-      plain_ = std::make_unique<PlainWs>(io_);
-      start_connect(*plain_);
+      conn->plain = std::make_unique<PlainWs>(io_);
+      start_connect(conn, *conn->plain);
     }
   }
 
   template <class Ws>
-  void start_connect(Ws& ws) {
+  void start_connect(const std::shared_ptr<Connection>& conn, Ws& ws) {
     const StreamConfig& cfg = engine_->config();
     const std::string port = std::to_string(cfg.port);
-    auto resolver = std::make_shared<tcp::resolver>(io_);
-    resolver->async_resolve(cfg.host, port, [this, &ws, resolver, port](beast::error_code ec,
-                                                                        tcp::resolver::results_type results) {
-      if (stopped_) return;
-      if (ec) {
-        handle_connect_failed(ec.message());
-        return;
-      }
-      beast::get_lowest_layer(ws).async_connect(
-          results, [this, &ws](beast::error_code ec2, const tcp::endpoint&) {
-            if (stopped_) return;
-            if (ec2) {
-              handle_connect_failed(ec2.message());
-              return;
-            }
-            continue_handshake(ws);
-          });
-    });
+    conn->resolver.async_resolve(
+        cfg.host, port,
+        [this, conn, &ws](beast::error_code ec, tcp::resolver::results_type results) {
+          if (stopped_ || conn != active_conn_) return;
+          if (ec) {
+            handle_connect_failed(conn, ec.message());
+            return;
+          }
+          beast::get_lowest_layer(ws).async_connect(
+              results, [this, conn, &ws](beast::error_code ec2, const tcp::endpoint&) {
+                if (stopped_ || conn != active_conn_) return;
+                if (ec2) {
+                  handle_connect_failed(conn, ec2.message());
+                  return;
+                }
+                apply_socket_options(ws);
+                continue_handshake(conn, ws);
+              });
+        });
   }
 
   template <class Ws>
-  void continue_handshake(Ws& ws) {
+  void apply_socket_options(Ws& ws) {
     const StreamConfig& cfg = engine_->config();
-    if constexpr (std::is_same_v<Ws, TlsWs>) {
-      SSL_set_tlsext_host_name(ws.next_layer().native_handle(), cfg.host.c_str());
-      ws.next_layer().async_handshake(ssl::stream_base::client, [this, &ws](beast::error_code ec) {
-        if (stopped_) return;
-        if (ec) {
-          handle_connect_failed(ec.message());
-          return;
-        }
-        websocket_handshake(ws);
-      });
-    } else {
-      websocket_handshake(ws);
+    auto& sock = beast::get_lowest_layer(ws).socket();
+    boost::system::error_code ec;
+    sock.set_option(tcp::no_delay(cfg.tcp_nodelay), ec);
+    if (cfg.recv_buffer_bytes > 0) {
+      sock.set_option(asio::socket_base::receive_buffer_size(cfg.recv_buffer_bytes), ec);
     }
   }
 
   template <class Ws>
-  void websocket_handshake(Ws& ws) {
+  void continue_handshake(const std::shared_ptr<Connection>& conn, Ws& ws) {
     const StreamConfig& cfg = engine_->config();
-    const std::string ua = cfg.user_agent.empty() ? (std::string("tickstream-cpp/") + version()) : cfg.user_agent;
+    if constexpr (std::is_same_v<Ws, TlsWs>) {
+      // RFC 6066: only set SNI for DNS hostnames, not literal IP addresses.
+      boost::system::error_code ip_ec;
+      asio::ip::make_address(cfg.host, ip_ec);
+      if (ip_ec) {
+        SSL_set_tlsext_host_name(ws.next_layer().native_handle(), cfg.host.c_str());
+      }
+      ws.next_layer().set_verify_callback(ssl::host_name_verification(cfg.host));
+      if (cached_session_) {
+        SSL_set_session(ws.next_layer().native_handle(), cached_session_);
+      }
+      ws.next_layer().async_handshake(
+          ssl::stream_base::client, [this, conn, &ws](beast::error_code ec) {
+            if (stopped_ || conn != active_conn_) return;
+            if (ec) {
+              handle_connect_failed(conn, ec.message());
+              return;
+            }
+            websocket_handshake(conn, ws);
+          });
+    } else {
+      websocket_handshake(conn, ws);
+    }
+  }
+
+  template <class Ws>
+  void websocket_handshake(const std::shared_ptr<Connection>& conn, Ws& ws) {
+    const StreamConfig& cfg = engine_->config();
+    const std::string ua =
+        cfg.user_agent.empty() ? (std::string("tickstream-cpp/") + version()) : cfg.user_agent;
     const auto extra = cfg.extra_headers;
     ws.set_option(websocket::stream_base::decorator([ua, extra](websocket::request_type& req) {
       req.set(boost::beast::http::field::user_agent, ua);
       for (const auto& kv : extra) req.set(kv.first, kv.second);
     }));
+    ws.read_size_hint(16384);
+    // Capture weak_ptr to avoid Connection -> ws -> callback -> Connection leak cycle.
+    std::weak_ptr<Connection> weak_conn = conn;
+    ws.control_callback([this, weak_conn](websocket::frame_type, beast::string_view) {
+      if (auto c = weak_conn.lock(); c && !stopped_ && c == active_conn_ && engine_) {
+        engine_->on_activity();
+      }
+    });
     std::string host = cfg.host;
     if ((cfg.tls && cfg.port != 443) || (!cfg.tls && cfg.port != 80)) {
       host += ':' + std::to_string(cfg.port);
     }
-    const std::string target = cfg.path + "?key=" + url_encode(cfg.api_key);
+    const std::string target = engine_->build_target();
     ws.binary(false);
-    ws.async_handshake(host, target, [this, &ws](beast::error_code ec) {
-      if (stopped_) return;
+    ws.async_handshake(host, target, [this, conn, &ws](beast::error_code ec) {
+      if (stopped_ || conn != active_conn_) return;
       if (ec) {
-        handle_connect_failed(ec.message());
+        handle_connect_failed(conn, ec.message());
         return;
       }
-      handle_opened(ws);
+      handle_opened(conn, ws);
     });
   }
 
   template <class Ws>
-  void handle_opened(Ws& ws) {
+  void handle_opened(const std::shared_ptr<Connection>& conn, Ws& ws) {
+    connect_timer_.cancel();
     if (engine_) engine_->on_opened();
-    publish_stats();
-    start_read(ws);
+    if (!stopped_ && conn == active_conn_) start_read(conn, ws);
   }
 
   template <class Ws>
-  void start_read(Ws& ws) {
-    read_buf_.clear();
-    ws.async_read(read_buf_, [this, &ws](beast::error_code ec, std::size_t n) {
-      if (stopped_) return;
-      if (ec) {
-        handle_closed(ec.message());
-        return;
-      }
-      const auto data = read_buf_.data();
-      const std::string_view text(static_cast<const char*>(data.data()), n);
-      if (engine_) engine_->on_text(text);
-      publish_stats();
-      read_buf_.consume(n);
-      start_read(ws);
-    });
+  void start_read(const std::shared_ptr<Connection>& conn, Ws& ws) {
+    ws.async_read(conn->read_buf,
+                  [this, conn, &ws](beast::error_code ec, std::size_t n) {
+                    if (stopped_ || conn != active_conn_) return;
+                    if (ec) {
+                      int close_code = 0;
+                      std::string reason = ec.message();
+                      if (ec == websocket::error::closed) {
+                        const auto& cr = ws.reason();
+                        if (cr.code != websocket::close_code::none) {
+                          close_code = static_cast<int>(cr.code);
+                        }
+                        if (!cr.reason.empty()) {
+                          reason.assign(cr.reason.data(), cr.reason.size());
+                        }
+                      }
+                      handle_closed(conn, close_code, reason);
+                      return;
+                    }
+                    if (!ws.got_text()) {
+                      if (engine_) engine_->on_activity();
+                      conn->read_buf.clear();
+                      if (!stopped_ && conn == active_conn_) start_read(conn, ws);
+                      return;
+                    }
+                    const std::int64_t recv_ts_ns =
+                        cfg_.capture_recv_ts ? steady_clock_ns() : 0;
+                    // Zero-copy SIMDJSON padding directly in Beast's flat_buffer.
+                    auto pad = conn->read_buf.prepare(simdjson::SIMDJSON_PADDING);
+                    std::memset(pad.data(), 0, simdjson::SIMDJSON_PADDING);
+                    char* msg_ptr = static_cast<char*>(pad.data()) - n;
+                    const std::size_t cap = n + simdjson::SIMDJSON_PADDING;
+                    if (engine_) engine_->on_text_padded(msg_ptr, n, cap, recv_ts_ns);
+                    conn->read_buf.clear();
+                    if (!stopped_ && conn == active_conn_) start_read(conn, ws);
+                  });
   }
 
-  void handle_connect_failed(const std::string& reason) {
+  void handle_connect_failed(const std::shared_ptr<Connection>& conn, const std::string& reason) {
+    if (conn != active_conn_) return;
     close_transport();
     if (engine_) engine_->on_open_failed(reason);
-    publish_stats();
   }
 
-  void handle_closed(const std::string& reason) {
+  void handle_closed(const std::shared_ptr<Connection>& conn, int close_code,
+                     const std::string& reason) {
+    if (conn != active_conn_) return;
     close_transport();
-    if (engine_) engine_->on_closed(0, reason);
-    publish_stats();
+    if (engine_) engine_->on_closed(close_code, reason);
   }
 
   template <class Ws>
-  void close_ws(Ws* ws) {
+  static void cancel_and_close_ws(Ws* ws) {
     if (!ws) return;
     beast::error_code ec;
     beast::get_lowest_layer(*ws).socket().cancel(ec);
@@ -396,71 +580,82 @@ class StreamClientImpl {
   }
 
   void close_transport() {
-    close_ws(plain_.get());
-    close_ws(tls_.get());
-    write_queue_.clear();
-    write_in_progress_ = false;
+    connect_timer_.cancel();
+    ping_timer_.cancel();
+    liveness_timer_.cancel();
+    // Detach active_conn_ BEFORE cancelling so stale completions ignore it,
+    // and keep old write_queue/read_buf intact until cancelled ops unwind.
+    auto old = std::move(active_conn_);
+    if (!old) return;
+    old->resolver.cancel();
+    cancel_and_close_ws(old->plain.get());
+    cancel_and_close_ws(old->tls.get());
   }
 
   void send_frame(std::string_view frame) {
-    if (stopped_) return;
-    if (write_queue_.size() >= engine_->config().max_pending_writes) {
+    if (stopped_ || !active_conn_) return;
+    auto conn = active_conn_;
+    if (conn->write_queue.size() >= engine_->config().max_pending_writes) {
+      if (engine_) engine_->note_write_queue_overflow();
       close_transport();
       if (engine_) engine_->on_closed(0, "write_queue_overflow");
       return;
     }
-    write_queue_.emplace_back(frame);
-    if (!write_in_progress_) start_write();
+    conn->write_queue.emplace_back(frame);
+    if (!conn->write_in_progress) start_write(conn);
   }
 
-  void start_write() {
-    if (write_in_progress_ || write_queue_.empty()) return;
-    write_in_progress_ = true;
-    if (plain_) {
-      write_next(*plain_);
-    } else if (tls_) {
-      write_next(*tls_);
+  void start_write(const std::shared_ptr<Connection>& conn) {
+    if (conn != active_conn_ || conn->write_in_progress || conn->write_queue.empty()) return;
+    conn->write_in_progress = true;
+    if (conn->plain) {
+      write_next(conn, *conn->plain);
+    } else if (conn->tls) {
+      write_next(conn, *conn->tls);
     } else {
-      write_in_progress_ = false;
+      conn->write_in_progress = false;
     }
   }
 
   template <class Ws>
-  void write_next(Ws& ws) {
+  void write_next(const std::shared_ptr<Connection>& conn, Ws& ws) {
     ws.text(true);
-    ws.async_write(asio::buffer(write_queue_.front()), [this, &ws](beast::error_code ec, std::size_t) {
-      if (stopped_) return;
-      write_in_progress_ = false;
-      if (ec) {
-        handle_closed(ec.message());
-        return;
-      }
-      write_queue_.pop_front();
-      if (!write_queue_.empty()) start_write();
-    });
+    ws.async_write(asio::buffer(conn->write_queue.front()),
+                   [this, conn, &ws](beast::error_code ec, std::size_t) {
+                     if (stopped_ || conn != active_conn_) return;
+                     conn->write_in_progress = false;
+                     if (ec) {
+                       handle_closed(conn, 0, ec.message());
+                       return;
+                     }
+                     conn->write_queue.pop_front();
+                     if (!conn->write_queue.empty()) start_write(conn);
+                   });
   }
 
   StreamConfig cfg_;
   StreamHandlers handlers_;
-  asio::io_context io_;
-  asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
+  asio::io_context io_{1};
+  std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_;
+  asio::steady_timer connect_timer_{io_};
   asio::steady_timer reconnect_timer_{io_};
   asio::steady_timer ping_timer_{io_};
   asio::steady_timer liveness_timer_{io_};
   ssl::context ssl_ctx_{ssl::context::tls_client};
-  std::unique_ptr<PlainWs> plain_;
-  std::unique_ptr<TlsWs> tls_;
-  beast::flat_buffer read_buf_;
-  std::deque<std::string> write_queue_;
-  bool write_in_progress_ = false;
+  SSL_SESSION* cached_session_ = nullptr;
+  std::shared_ptr<Connection> active_conn_;
+  std::uint64_t next_conn_id_ = 0;
   bool stopped_ = false;
+  bool need_restart_ = false;
   std::atomic<std::uint64_t> next_sub_id_{0};
+  std::uint64_t session_gen_ = 0;
+  std::uint64_t current_session_ = 0;
+  std::atomic<std::uint64_t> active_session_{0};
   std::unique_ptr<StreamEngine> engine_;
+  std::mutex lifecycle_mu_;
   std::thread thread_;
-  std::thread::id io_thread_id_;
   std::string ca_error_;
-  mutable std::mutex stats_mu_;
-  StreamStats published_stats_;
+  AtomicStreamStats stats_;
 };
 
 }  // namespace tickstream::detail
@@ -471,6 +666,8 @@ StreamClient::StreamClient(StreamConfig config, StreamHandlers handlers)
     : impl_(std::make_unique<detail::StreamClientImpl>(std::move(config), std::move(handlers))) {}
 
 StreamClient::~StreamClient() = default;
+StreamClient::StreamClient(StreamClient&&) noexcept = default;
+StreamClient& StreamClient::operator=(StreamClient&&) noexcept = default;
 
 void StreamClient::start() { impl_->start(); }
 

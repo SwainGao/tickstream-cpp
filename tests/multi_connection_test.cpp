@@ -136,11 +136,10 @@ TEST(MultiConnection, TwoThreadsFanIntoSpscRings) {
   std::vector<std::unique_ptr<tickstream::StreamClient>> clients;
   for (int c = 0; c < kConns; ++c) {
     tickstream::StreamHandlers handlers;
-    handlers.on_tick = [&rings, &dropped](const tickstream::Tick& t) {
+    handlers.on_tick = [&rings, &dropped, c](const tickstream::Tick& t) {
       RingTick rt{-1, t.price};
       rt.seq = static_cast<std::int64_t>(t.price);
-      const int ring = (t.symbol == "ES") ? 0 : 1;
-      if (!rings[ring].try_push(rt)) dropped.fetch_add(1);
+      if (!rings[c].try_push(rt)) dropped.fetch_add(1);
     };
     clients.push_back(std::make_unique<tickstream::StreamClient>(cfg, std::move(handlers)));
   }
@@ -149,7 +148,7 @@ TEST(MultiConnection, TwoThreadsFanIntoSpscRings) {
   std::atomic<std::int64_t> consumed{0};
   std::atomic<bool> consumer_stop{false};
   std::int64_t expected_seq[kConns] = {0, 0};
-  std::int64_t last_value[kConns] = {-1, -1};
+  std::int64_t base[kConns] = {-1, -1};
   std::atomic<int> order_errors{0};
   std::thread consumer([&] {
     while (!consumer_stop.load(std::memory_order_acquire)) {
@@ -158,7 +157,8 @@ TEST(MultiConnection, TwoThreadsFanIntoSpscRings) {
         RingTick rt;
         if (rings[c].try_pop(rt)) {
           got = true;
-          const std::int64_t expected = static_cast<std::int64_t>(c * 100000 + expected_seq[c]);
+          if (base[c] < 0) base[c] = (rt.seq / 100000) * 100000;
+          const std::int64_t expected = base[c] + expected_seq[c];
           if (rt.seq != expected) ++order_errors;
           ++expected_seq[c];
           consumed.fetch_add(1, std::memory_order_release);

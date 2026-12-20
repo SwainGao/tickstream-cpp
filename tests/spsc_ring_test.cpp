@@ -88,3 +88,75 @@ TEST(SpscRing, CrossThreadStressNoLossInOrder) {
   EXPECT_EQ(expected, kItems);
   EXPECT_FALSE(ring.try_pop(out));
 }
+
+TEST(SpscRing, EdgeCapacitiesAndEmpty) {
+  tickstream::SpscRing<int> r0(0);
+  EXPECT_EQ(r0.capacity(), 2u);
+  EXPECT_TRUE(r0.empty());
+  tickstream::SpscRing<int> r1(1);
+  EXPECT_EQ(r1.capacity(), 2u);
+  EXPECT_TRUE(r1.try_push(10));
+  EXPECT_FALSE(r1.empty());
+  EXPECT_TRUE(r1.try_push(20));
+  EXPECT_FALSE(r1.try_push(30));
+}
+
+TEST(SpscRing, OverAlignedStruct) {
+  struct alignas(64) CacheAligned {
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+  };
+  tickstream::SpscRing<CacheAligned> ring(4);
+  for (std::uint64_t i = 0; i < 4; ++i) {
+    ASSERT_TRUE(ring.try_push(CacheAligned{i, i * 3}));
+  }
+  for (std::uint64_t i = 0; i < 4; ++i) {
+    CacheAligned out;
+    ASSERT_TRUE(ring.try_pop(out));
+    EXPECT_EQ(out.a, i);
+    EXPECT_EQ(out.b, i * 3);
+  }
+}
+
+TEST(SpscRing, BatchPushPop) {
+  tickstream::SpscRing<int> ring(8);
+  const int in[5] = {1, 2, 3, 4, 5};
+  EXPECT_EQ(ring.try_push_batch(in), 5u);
+  const int in2[5] = {6, 7, 8, 9, 10};
+  EXPECT_EQ(ring.try_push_batch(in2), 3u);
+  int out[6] = {};
+  EXPECT_EQ(ring.try_pop_batch(out), 6u);
+  for (int i = 0; i < 6; ++i) EXPECT_EQ(out[i], i + 1);
+  EXPECT_EQ(ring.try_pop_batch(out), 2u);
+  EXPECT_EQ(out[0], 7);
+  EXPECT_EQ(out[1], 8);
+  EXPECT_TRUE(ring.empty());
+}
+
+TEST(SpscRing, SmallRingStressNoUnderflow) {
+  constexpr std::int64_t kItems = 100000;
+  tickstream::SpscRing<Pod> ring(4);
+  std::atomic<bool> done{false};
+  std::thread producer([&] {
+    for (std::int64_t seq = 0; seq < kItems;) {
+      if (ring.try_push(Pod{seq, static_cast<double>(seq)})) ++seq;
+      else std::this_thread::yield();
+    }
+    done.store(true, std::memory_order_release);
+  });
+  std::int64_t expected = 0;
+  Pod out;
+  while (expected < kItems) {
+    EXPECT_LE(ring.size_approx(), ring.capacity());
+    if (ring.try_pop(out)) {
+      ASSERT_EQ(out.seq, expected);
+      ++expected;
+    } else if (done.load(std::memory_order_acquire) && ring.empty()) {
+      break;
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  producer.join();
+  EXPECT_EQ(expected, kItems);
+}

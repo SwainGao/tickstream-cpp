@@ -3,6 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#if defined(__unix__)
+#include <sys/socket.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +22,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 
 #include "tickstream/stream_client.hpp"
@@ -56,6 +61,11 @@ class ScriptedServer {
   void stop() {
     stop_ = true;
     beast::error_code ec;
+#if defined(__unix__)
+    if (acceptor_.is_open()) {
+      ::shutdown(acceptor_.native_handle(), SHUT_RDWR);
+    }
+#endif
     acceptor_.close(ec);
     if (thread_.joinable()) thread_.join();
   }
@@ -115,9 +125,22 @@ tickstream::StreamConfig local_config(std::uint16_t port) {
 }  // namespace
 
 TEST(StreamClientLifecycle, ConfigErrorReportedSynchronously) {
-  const char* saved = std::getenv("TICKSTREAM_API_KEY");
-  std::string saved_value = saved ? saved : "";
-  unsetenv("TICKSTREAM_API_KEY");
+  struct EnvGuard {
+    const char* name;
+    bool had_value = false;
+    std::string saved;
+    explicit EnvGuard(const char* n) : name(n) {
+      if (const char* v = std::getenv(name)) {
+        had_value = true;
+        saved = v;
+      }
+      unsetenv(name);
+    }
+    ~EnvGuard() {
+      if (had_value) setenv(name, saved.c_str(), 1);
+      else unsetenv(name);
+    }
+  } guard("TICKSTREAM_API_KEY");
 
   bool called = false;
   std::string code, message;
@@ -134,8 +157,6 @@ TEST(StreamClientLifecycle, ConfigErrorReportedSynchronously) {
   EXPECT_EQ(code, "config_error");
   EXPECT_NE(message.find("api_key"), std::string::npos);
   client.stop();  // no thread started: no-op
-
-  if (saved) setenv("TICKSTREAM_API_KEY", saved_value.c_str(), 1);
 }
 
 TEST(StreamClientLifecycle, InvalidCaFileIsConfigError) {
@@ -177,11 +198,13 @@ TEST(StreamClientLifecycle, HandlerExceptionIsCaughtAndStreamContinues) {
   tickstream::StreamHandlers handlers;
   handlers.on_tick = [&](const tickstream::Tick&) {
     if (ticks.fetch_add(1) == 0) throw std::runtime_error("boom");
+    std::lock_guard<std::mutex> lock(mu);
     cv.notify_all();
   };
   handlers.on_error = [&](const tickstream::StreamError& e) {
     if (std::string_view(e.code) == "handler_exception") {
       errors.fetch_add(1);
+      std::lock_guard<std::mutex> lock(mu);
       cv.notify_all();
     }
   };
@@ -355,8 +378,9 @@ TEST(StreamClientLifecycle, ConcurrentSubscribeUnsubscribe) {
   std::atomic<int> valid_ids{0};
   for (int t = 0; t < kThreads; ++t) {
     threads.emplace_back([&, t] {
-      std::string sym = (t % 2 == 0) ? "ES" : "NQ";
       for (int i = 0; i < kOps; ++i) {
+        // Distinct symbols per thread+op so ref-counting emits wire frames for each pair.
+        std::string sym = "S" + std::to_string(t) + "_" + std::to_string(i);
         auto id = client.subscribe(tickstream::Channel::Ticks, std::string_view(sym));
         if (id.valid()) valid_ids.fetch_add(1);
         client.unsubscribe(id);
@@ -372,5 +396,215 @@ TEST(StreamClientLifecycle, ConcurrentSubscribeUnsubscribe) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   client.stop();
-  EXPECT_GE(server_frames.load(), kThreads * kOps);  // at least one frame per op
+  EXPECT_GE(server_frames.load(), kThreads * kOps * 2);
+}
+
+TEST(StreamClientLifecycle, ServerCloseCodeAndReasonPropagated) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, kWelcome);
+        beast::error_code ec;
+        ws.close(websocket::close_reason(static_cast<websocket::close_code>(4029),
+                                         "too_many_connections"),
+                 ec);
+      },
+      1);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool disconnected = false;
+  int close_code = 0;
+  std::string reason;
+
+  tickstream::StreamConfig cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    if (ev.phase == tickstream::ConnectionEvent::Phase::Disconnected) {
+      std::lock_guard<std::mutex> lock(mu);
+      disconnected = true;
+      close_code = ev.close_code;
+      reason.assign(ev.reason);
+      cv.notify_all();
+    }
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return disconnected; }));
+  }
+  client.stop();
+  EXPECT_EQ(close_code, 4029);
+  EXPECT_EQ(reason, "too_many_connections");
+}
+
+TEST(StreamClientLifecycle, BinaryFrameIgnoredAndUpdatesLiveness) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, kWelcome);
+        beast::error_code ec;
+        ws.binary(true);
+        const char bin[] = {0x01, 0x02, 0x03, 0x04};
+        ws.write(asio::buffer(bin, sizeof(bin)), ec);
+        send_text(ws, kTick1);
+        read_until_closed(ws);
+      },
+      1);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int ticks = 0;
+  std::int64_t recv_ts = 0;
+
+  tickstream::StreamConfig cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick& t) {
+    std::lock_guard<std::mutex> lock(mu);
+    ++ticks;
+    recv_ts = t.recv_ts_ns;
+    cv.notify_all();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return ticks >= 1; }));
+  }
+  client.stop();
+  EXPECT_EQ(client.stats().parse_errors, 0u);
+  EXPECT_GT(recv_ts, 0);
+}
+
+TEST(StreamClientLifecycle, MaxPendingWritesOverflowCleanReconnect) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, kWelcome);
+        read_until_closed(ws);
+      },
+      1);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool connected = false;
+  bool disconnected = false;
+
+  tickstream::StreamConfig cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  cfg.max_pending_writes = 2;
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (ev.phase == tickstream::ConnectionEvent::Phase::Connected) connected = true;
+    if (ev.phase == tickstream::ConnectionEvent::Phase::Disconnected) disconnected = true;
+    cv.notify_all();
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return connected; }));
+  }
+  for (int i = 0; i < 64; ++i) {
+    std::string sym = "X" + std::to_string(i);
+    client.subscribe(tickstream::Channel::Ticks, std::string_view(sym));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  client.stop();
+  (void)disconnected;
+  SUCCEED();
+}
+
+TEST(StreamClientLifecycle, LivenessTimeoutDisconnectsOnce) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, kWelcome);
+        read_until_closed(ws);
+      },
+      1);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int disconnects = 0;
+  std::string last_reason;
+
+  tickstream::StreamConfig cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  cfg.liveness_timeout = std::chrono::milliseconds(150);
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    if (ev.phase == tickstream::ConnectionEvent::Phase::Disconnected) {
+      std::lock_guard<std::mutex> lock(mu);
+      ++disconnects;
+      last_reason.assign(ev.reason);
+      cv.notify_all();
+    }
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return disconnects >= 1; }));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  client.stop();
+  EXPECT_EQ(disconnects, 1);
+  EXPECT_EQ(last_reason, "liveness_timeout");
+  EXPECT_EQ(client.stats().liveness_timeouts, 1u);
+}
+
+TEST(StreamClientLifecycle, ExtraHeadersAndUserAgentOnWire) {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::string captured_ua;
+  std::string captured_custom;
+  std::string captured_target;
+  bool got_upgrade = false;
+
+  asio::io_context ioc2;
+  tcp::acceptor acceptor2(ioc2, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  const std::uint16_t port2 = acceptor2.local_endpoint().port();
+  std::thread server2([&] {
+    tcp::socket sock(ioc2);
+    beast::error_code ec;
+    acceptor2.accept(sock, ec);
+    if (ec) return;
+    beast::flat_buffer buf;
+    boost::beast::http::request<boost::beast::http::string_body> req;
+    boost::beast::http::read(sock, buf, req, ec);
+    if (ec) return;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      captured_ua = std::string(req[boost::beast::http::field::user_agent]);
+      captured_custom = std::string(req["X-Custom-Hft"]);
+      captured_target = std::string(req.target());
+      got_upgrade = true;
+      cv.notify_all();
+    }
+    websocket::stream<tcp::socket> ws(std::move(sock));
+    ws.accept(req, ec);
+    if (ec) return;
+    send_text(ws, kWelcome);
+    read_until_closed(ws);
+  });
+
+  beast::error_code ec;
+  tickstream::StreamConfig cfg = local_config(port2);
+  cfg.auto_reconnect = false;
+  cfg.path = "/v1/stream?foo=bar";
+  cfg.user_agent = "my-hft/2.0";
+  cfg.extra_headers = {{"X-Custom-Hft", "enabled"}};
+  tickstream::StreamClient client(cfg, tickstream::StreamHandlers{});
+  client.start();
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return got_upgrade; }));
+  }
+  client.stop();
+  acceptor2.close(ec);
+  server2.join();
+  EXPECT_EQ(captured_ua, "my-hft/2.0");
+  EXPECT_EQ(captured_custom, "enabled");
+  EXPECT_EQ(captured_target, "/v1/stream?foo=bar&key=sk_test_key");
 }

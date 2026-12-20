@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tickstream {
@@ -23,7 +24,7 @@ enum class ErrorCategory : std::uint8_t {
 };
 
 /// A failed call. Server-provided `code` and `message` are preserved verbatim;
-/// `requires` names the missing entitlement on gated packages when the server sent one.
+/// `requires_plan` names the missing entitlement on gated packages when the server sent one.
 struct Error {
   ErrorCategory category = ErrorCategory::Api;
   int http_status = 0;
@@ -35,29 +36,42 @@ struct Error {
   std::optional<std::int64_t> retry_after_seconds;
   /// Extra guidance from 403 envelopes (e.g. `your_request_types`), when sent.
   std::vector<std::string> your_request_types;
+
+  /// True when the response is a 403 plan/entitlement gate.
+  bool is_gated() const noexcept {
+    return category == ErrorCategory::Api && http_status == 403 &&
+           (!requires_plan.empty() ||
+            (code.size() >= 9 && code.compare(code.size() - 9, 9, "_required") == 0));
+  }
 };
 
-/// Minimal outcome type: either a value or an Error.
+/// Outcome type holding either a value `T` or an `Error`.
 template <class T>
 class Result {
  public:
-  Result(T value) : value_(std::move(value)) {}
-  Result(Error error) : error_(std::move(error)) {}
+  Result(T value) : storage_(std::in_place_index<0>, std::move(value)) {}
+  Result(Error error) : storage_(std::in_place_index<1>, std::move(error)) {}
 
-  bool ok() const noexcept { return value_.has_value(); }
+  bool ok() const noexcept { return storage_.index() == 0; }
   explicit operator bool() const noexcept { return ok(); }
 
-  const T& value() const& { return *value_; }
-  T& value() & { return *value_; }
-  T&& value() && { return std::move(*value_); }
-  const T& operator*() const& { return *value_; }
-  T& operator*() & { return *value_; }
+  const T& value() const& { return std::get<0>(storage_); }
+  T& value() & { return std::get<0>(storage_); }
+  T&& value() && { return std::move(std::get<0>(storage_)); }
+  const T& operator*() const& { return std::get<0>(storage_); }
+  T& operator*() & { return std::get<0>(storage_); }
+  const T* operator->() const { return &std::get<0>(storage_); }
+  T* operator->() { return &std::get<0>(storage_); }
 
-  const Error& error() const { return error_; }
+  const Error& error() const& {
+    if (storage_.index() == 1) return std::get<1>(storage_);
+    static const Error kEmpty{};
+    return kEmpty;
+  }
+  Error&& error() && { return std::move(std::get<1>(storage_)); }
 
  private:
-  std::optional<T> value_;
-  Error error_;
+  std::variant<T, Error> storage_;
 };
 
 /// Response metadata exposed on every REST result.

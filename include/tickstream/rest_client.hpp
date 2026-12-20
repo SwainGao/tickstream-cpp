@@ -1,11 +1,14 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "tickstream/detail/http_transport.hpp"
@@ -20,10 +23,18 @@ struct RestConfig {
   std::string api_key;
   std::string base_url = "https://api.tick-stream.xyz/v1";
   std::chrono::milliseconds timeout{30000};
-  /// Automatic retries for 5xx responses and transport failures (4xx is never retried).
+  std::chrono::milliseconds connect_timeout{10000};
+  /// Automatic retries for idempotent GET requests on 5xx, transport failures
+  /// and timeouts. POST requests and 4xx responses are never auto-retried.
   std::uint32_t max_retries = 0;
-  /// Base delay between retries (Retry-After overrides it when present).
+  /// Base delay between retries (exponential backoff; Retry-After overrides up to max_retry_after).
   std::chrono::milliseconds retry_delay{500};
+  /// Upper bound on how long the client will sleep honoring a Retry-After header.
+  std::chrono::seconds max_retry_after{60};
+  /// Optional custom CA bundle path (empty -> system trust store).
+  std::string ca_file;
+  /// Maximum response body size accepted by the default libcurl transport.
+  std::size_t max_response_bytes = 64u * 1024u * 1024u;
 };
 
 namespace detail {
@@ -158,6 +169,7 @@ struct BookHistory {
   std::string symbol;
   std::uint64_t count = 0;
   bool truncated = false;
+  bool history_clamped = false;
   std::vector<BookHistoryRow> rows;
   std::string raw;
   std::string_view raw_json() const noexcept { return raw; }
@@ -200,8 +212,9 @@ struct OptionChainResult {
 /// One named field of a generic option-history row.
 struct RowField {
   std::string name;
-  enum class Kind : std::uint8_t { String, Number, Boolean, Other } kind = Kind::Other;
+  enum class Kind : std::uint8_t { String, Number, Boolean, Other, Integer } kind = Kind::Other;
   double number = 0.0;
+  std::int64_t integer = 0;
   bool boolean = false;
   std::string text;
 };
@@ -213,6 +226,7 @@ struct Row {
 
   bool has(std::string_view name) const noexcept;
   std::optional<double> number(std::string_view name) const noexcept;
+  std::optional<std::int64_t> integer(std::string_view name) const noexcept;
   std::optional<std::string_view> string(std::string_view name) const noexcept;
   bool boolean(std::string_view name, bool default_value = false) const noexcept;
   std::string_view raw_json() const noexcept { return raw; }
@@ -258,7 +272,7 @@ struct Strikes {
 // Query types
 // ---------------------------------------------------------------------------
 
-/// The 11 row-returning /v1/options/<type> requests (`chain` has its own method).
+/// Row-returning /v1/options/<type> requests (`chain` has its own method).
 enum class OptionRequest {
   Greeks,
   Eod,
@@ -271,6 +285,9 @@ enum class OptionRequest {
   TradeGreeks,
   AtTime,
   Root,
+  GreeksFirstOrder,
+  GreeksSecondOrder,
+  GreeksThirdOrder,
 };
 
 const char* option_request_wire_name(OptionRequest type) noexcept;
@@ -287,6 +304,7 @@ struct L3Query {
   std::string symbol;
   std::optional<std::string> start;
   std::optional<std::string> end;
+  std::optional<std::int64_t> limit;
 };
 
 struct HistoryQuery {
@@ -318,6 +336,11 @@ struct OptionQuery {
   std::optional<std::string> at;
 };
 
+struct RawResponse {
+  RestMeta meta;
+  std::string body;
+};
+
 /// Synchronous, thread-safe REST client for the Tickstream market-data API.
 class RestClient {
  public:
@@ -327,6 +350,8 @@ class RestClient {
   ~RestClient();
   RestClient(const RestClient&) = delete;
   RestClient& operator=(const RestClient&) = delete;
+  RestClient(RestClient&&) noexcept;
+  RestClient& operator=(RestClient&&) noexcept;
 
   Result<Symbols> get_symbols() const;
   Result<Metrics> get_metrics() const;
@@ -339,6 +364,15 @@ class RestClient {
   Result<OptionRows> get_option_rows(OptionRequest type, const OptionQuery& query) const;
   Result<Expirations> get_option_expirations(std::string_view symbol) const;
   Result<Strikes> get_option_strikes(std::string_view symbol, std::string_view expiration) const;
+
+  /// Generic escape hatch for endpoints not yet wrapped by typed methods.
+  Result<RawResponse> get_raw(
+      std::string_view path,
+      std::span<const std::pair<std::string_view, std::string_view>> params = {},
+      bool with_auth = true) const;
+  /// Generic POST escape hatch. POST requests are NEVER auto-retried.
+  Result<RawResponse> post_raw(std::string_view path, std::string_view json_body,
+                               bool with_auth = true) const;
 
  private:
   std::unique_ptr<detail::RestClientImpl> impl_;

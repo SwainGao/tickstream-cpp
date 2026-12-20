@@ -10,22 +10,24 @@ case "${1:-release}" in
     ;;
   san)
     cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
     cmake --build build-san -j
-    ctest --test-dir build-san --output-on-failure
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ctest --test-dir build-san --output-on-failure
     ;;
   tsan)
     cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
       -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
-      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread"
     cmake --build build-tsan -j
     ctest --test-dir build-tsan --output-on-failure
     ;;
   bench)
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j --target tickstream_bench tickstream_latency_bench tickstream_multi_conn_bench
-    ./build/benchmarks/tickstream_bench --benchmark_min_time=0.2s
+    ./build/benchmarks/tickstream_bench
     ./build/benchmarks/tickstream_latency_bench
     ./build/benchmarks/tickstream_multi_conn_bench
     ;;

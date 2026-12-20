@@ -363,15 +363,18 @@ TEST(StreamEngine, LivenessTimeoutReconnects) {
   h.liveness_delays.clear();
   h.connections.clear();
 
-  // Activity during the window keeps the connection alive.
+  // Activity during the window keeps the connection alive and reschedules remaining.
+  h.now += milliseconds(20000);
   h.engine->on_text(R"({"type":"tick","symbol":"ES","price":1,"size":1,"side":"buy","exch":"CME","ts":1,"tsu":1})");
+  h.now += milliseconds(25000);
   h.engine->on_liveness_due();
   EXPECT_EQ(h.close_transport_calls, 0);
   EXPECT_TRUE(h.connections.empty());
   ASSERT_EQ(h.liveness_delays.size(), 1u);
-  EXPECT_EQ(h.liveness_delays[0], milliseconds(45000));
+  EXPECT_EQ(h.liveness_delays[0], milliseconds(20000));
 
-  // No activity: treated as a disconnect and scheduled for reconnect.
+  // No activity for full timeout: treated as a disconnect and scheduled for reconnect.
+  h.now += milliseconds(20000);
   h.engine->on_liveness_due();
   EXPECT_EQ(h.close_transport_calls, 1);
   ASSERT_EQ(h.connections.size(), 1u);
@@ -379,6 +382,7 @@ TEST(StreamEngine, LivenessTimeoutReconnects) {
   EXPECT_EQ(h.connections[0].reason, "liveness_timeout");
   ASSERT_EQ(h.reconnect_delays.size(), 1u);
   EXPECT_EQ(h.reconnect_delays[0], milliseconds(1000));
+  EXPECT_EQ(h.snapshot().liveness_timeouts, 1u);
 }
 
 TEST(StreamEngine, LivenessDisabledByZero) {
@@ -447,6 +451,103 @@ TEST(StreamEngine, BuildUrl) {
   plain.port = 8080;
   Harness h2(plain);
   EXPECT_EQ(h2.engine->build_url(), "ws://127.0.0.1:8080/v1/stream?key=k");
+}
+
+TEST(StreamEngine, InvalidChannelRejected) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.sent.clear();
+  std::string_view syms[] = {"ES"};
+  auto id = h.engine->subscribe(static_cast<Channel>(255), syms);
+  EXPECT_FALSE(id.valid());
+  EXPECT_TRUE(h.sent.empty());
+}
+
+TEST(StreamEngine, SubscriptionRefCountAndDedup) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.sent.clear();
+  std::string_view s1[] = {"es", "ES", "nq"};
+  auto id1 = h.engine->subscribe(Channel::Ticks, s1);
+  ASSERT_TRUE(id1.valid());
+  ASSERT_EQ(h.sent.size(), 1u);
+  EXPECT_EQ(h.sent[0], R"({"op":"subscribe","channel":"ticks","symbols":["ES","NQ"]})");
+
+  // Overlapping handle for ES must not re-send subscribe.
+  std::string_view s2[] = {"ES"};
+  auto id2 = h.engine->subscribe(Channel::Ticks, s2);
+  ASSERT_TRUE(id2.valid());
+  EXPECT_EQ(h.sent.size(), 1u);
+
+  // Removing id2 leaves ES active because id1 still holds a ref.
+  h.engine->unsubscribe(id2);
+  EXPECT_EQ(h.sent.size(), 1u);
+
+  // Removing id1 unsubscribes both ES and NQ.
+  h.engine->unsubscribe(id1);
+  ASSERT_EQ(h.sent.size(), 2u);
+  EXPECT_EQ(h.sent[1], R"({"op":"unsubscribe","channel":"ticks","symbols":["ES","NQ"]})");
+}
+
+TEST(StreamEngine, PingIntervalZeroDoesNotSpin) {
+  StreamConfig cfg;
+  cfg.ping_interval = milliseconds(0);
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_opened();
+  EXPECT_TRUE(h.ping_delays.empty());
+  h.engine->on_ping_due();
+  EXPECT_TRUE(h.sent.empty());
+}
+
+TEST(StreamEngine, DuplicateDisconnectIsIdempotent) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.connections.clear();
+  h.engine->on_closed(1000, "first");
+  h.engine->on_closed(0, "second");
+  EXPECT_EQ(h.connections.size(), 1u);
+  EXPECT_EQ(h.connections[0].close_code, 1000);
+  EXPECT_EQ(h.connections[0].reason, "first");
+  EXPECT_EQ(h.reconnect_delays.size(), 1u);
+}
+
+TEST(StreamEngine, StopInsideConnectedCallbackDoesNotArmTimers) {
+  Harness h;
+  std::unique_ptr<StreamEngine> e;
+  EngineHooks hooks;
+  hooks.send = [&](std::string_view f) { h.sent.emplace_back(f); };
+  hooks.schedule_ping = [&](milliseconds d) { h.ping_delays.push_back(d); };
+  hooks.schedule_liveness = [&](milliseconds d) { h.liveness_delays.push_back(d); };
+  hooks.on_connection = [&](const ConnectionEvent& ev) {
+    if (ev.phase == ConnectionEvent::Phase::Connected) e->stop();
+  };
+  e = std::make_unique<StreamEngine>(h.config, std::move(hooks));
+  e->start();
+  e->on_opened();
+  EXPECT_TRUE(h.ping_delays.empty());
+  EXPECT_TRUE(h.liveness_delays.empty());
+}
+
+TEST(StreamEngine, ServerPingEchoesId) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.sent.clear();
+  h.engine->on_text(R"({"type":"ping","id":42})");
+  ASSERT_EQ(h.sent.size(), 1u);
+  EXPECT_EQ(h.sent[0], R"({"op":"pong","id":42})");
+}
+
+TEST(StreamEngine, BuildTargetHandlesExistingQuery) {
+  StreamConfig cfg;
+  cfg.api_key = "k";
+  cfg.path = "/v1/stream?symbols=ES";
+  Harness h(cfg);
+  EXPECT_EQ(h.engine->build_target(), "/v1/stream?symbols=ES&key=k");
 }
 
 }  // namespace
