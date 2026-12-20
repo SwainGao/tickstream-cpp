@@ -102,7 +102,7 @@ inline bool is_digit(char c) { return static_cast<unsigned>(c - '0') <= 9u; }
 inline void consume_digits(const char*& p, const char* e, int limit, std::uint64_t& value, int& count) {
   count = 0;
   // Try 8-digit SWAR chunks first (only pays off for long digit runs).
-  while (count + 8 <= limit && p + 8 <= e) {
+  while (count + 8 <= limit && p + 8 <= e && is_digit(p[7])) {
     const std::uint64_t v = load_u64(p);
     if (!is_8digits(v)) break;
     value = value * 100000000ULL + parse_8digits(v);
@@ -158,9 +158,10 @@ inline bool fast_double(const char*& p, const char* e, double& out) {
     p = res.ptr;
     return true;
   }
-  static constexpr double kPow10[] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
+  static constexpr double kInvPow10[] = {1.0,      1e-1,     1e-2,     1e-3,     1e-4,
+                                         1e-5,     1e-6,     1e-7,     1e-8,     1e-9};
   double value = static_cast<double>(mant);
-  if (is_float) value += static_cast<double>(frac) / kPow10[frac_digits];
+  if (is_float) value += static_cast<double>(frac) * kInvPow10[frac_digits];
   out = neg ? -value : value;
   return true;
 }
@@ -680,20 +681,32 @@ struct JsonScanner {
   }
   bool levels_array(std::vector<Level>& levels, std::size_t& count) {
     count = 0;
-    if (!take('[')) return false;
-    if (take(']')) return true;
-    while (true) {
-      if (!take('[')) return false;
+    // Compact fast path: no whitespace between tokens (the common wire form).
+    // Anything unusual falls back to the on-demand parser upstream.
+    if (p >= e || *p != '[') return false;
+    ++p;
+    if (p < e && *p == ']') {
+      ++p;
+      return true;
+    }
+    for (;;) {
+      if (p >= e || *p != '[') return false;
+      ++p;
       double price = 0;
-      if (!number_double(price)) return false;
-      if (!take(',')) return false;
+      if (!fast_double(p, e, price)) return false;
+      if (p >= e || *p != ',') return false;
+      ++p;
       std::int64_t size = 0;
-      if (!number_int(size)) return false;
-      if (!take(']')) return false;
+      if (!parse_int_from_chars(p, e, size)) return false;
+      if (p >= e || *p != ']') return false;
+      ++p;
       levels.push_back(Level{price, size});
       ++count;
-      if (take(',')) continue;
-      return take(']');
+      if (p >= e) return false;
+      const char c = *p++;
+      if (c == ',') continue;
+      if (c == ']') return true;
+      return false;
     }
   }
 };

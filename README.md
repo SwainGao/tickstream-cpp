@@ -37,6 +37,6 @@ REST client against a fake HTTP transport replaying recorded fixtures.
 - `src/` — implementation and the internal frame parser
 - `tests/` — offline protocol fixture tests
 - `examples/smoke.cpp` — manual live smoke tool (`ts_smoke`)
-- `benchmarks/` — Google Benchmark parse baselines (see `docs/PERFORMANCE.md`)
+- `benchmarks/` — Google Benchmark parse baselines and the P50/P99/P99.9 latency histogram benchmark (see `docs/PERFORMANCE.md`)
 - `docs/` — performance notes
 - `ref/` — read-only clones of the official Python/Rust SDKs (not committed)

@@ -7,9 +7,19 @@ enabled so treat these as baselines, not guarantees.
 
 | Frame | Size | Time per frame |
 |---|---|---|
-| `tick` (single print) | ~140 B | ~230 ns |
-| `l3` (single order event) | ~250 B | ~450 ns |
-| `book` (400 levels per side) | ~25 KB | ~18.6 µs |
+| `tick` (single print) | ~140 B | ~160 ns |
+| `l3` (single order event) | ~250 B | ~285 ns |
+| `book` (400 levels per side) | ~25 KB | ~11.9 µs |
+
+Per-stage latency histogram (`./build/benchmarks/tickstream_latency_bench`, report-only,
+all targets PASS on the baseline host):
+
+| Stage | P50 | P99 | P99.9 | Target |
+|---|---|---|---|---|
+| `parse_tick` (bytes → ParsedFrame) | 171 ns | 238 ns | 683 ns | P99 ≤ 5 µs |
+| `dispatch` (parsed Tick → handler) | 15 ns | 17 ns | 19 ns | P99 ≤ 1 µs |
+| `e2e_tick` (engine on_text → callback) | 178 ns | 278 ns | 667 ns | P99 ≤ 20 µs, P99.9 ≤ 100 µs |
+| `e2e_book400` (engine on_text → callback) | 11.8 µs | 16.9 µs | 23.4 µs | P99 ≤ 20 µs, P99.9 ≤ 100 µs |
 
 ## What was optimized
 
@@ -21,23 +31,25 @@ enabled so treat these as baselines, not guarantees.
    ~2400 JSON tokens; simdjson on-demand traversal costs ~25–28 µs on it. The
    parser now scans `book` frames directly from the message buffer
    (`parse_book_fast`) and falls back to the on-demand parser on any unexpected
-   form. Level arrays are parsed with a digit-pair / 8-digit SWAR scanner
-   (`consume_digits`, `fast_double`), with `std::from_chars` fallback for
-   exponents and >18-digit integers.
-   Result: 400-level book frame 28.5 µs → ~18.6 µs.
+   form (pretty-printed JSON, escaped strings, unexpected keys). Level arrays
+   use a compact scanner with a digit-pair / 8-digit SWAR digit reader
+   (`consume_digits`) and fraction scaling by reciprocal multiply instead of
+   division; `std::from_chars` is the fallback for exponents and >18-digit
+   integers.
+   Result: 400-level book frame 28.5 µs → ~11.9 µs (2.4× faster).
 3. **Callback delivery.** Parsed values hold `std::string_view`/`std::span` into
    the receive buffer and parser storage; no string copies, no `std::string`
    allocations per frame. Strings are compared on `string_view`.
 
 ## Known limits / next steps
 
-- The `book` fast path is still byte-at-a-time for whitespace and punctuation;
-  a SIMD number scanner (or a table-driven whitespace skip) could bring the
-  400-level frame closer to ~5 µs, matching the P99 ≤ 5 µs JSON-parse target
-  for typical frames.
+- The `book` fast path is still byte-at-a-time for punctuation; a SIMD number
+  scanner could bring the 400-level frame closer to ~5 µs. (The P99 ≤ 5 µs
+  JSON-parse target is already met for typical frames: tick 238 ns P99.)
+- `e2e_book400` P99 is 16.9 µs, inside the 20 µs end-to-end target on this
+  host; treat the margin as thin under CPU scaling/noise.
 - The benchmark measures the parser in isolation; network, frame dispatch and
   the Boost.Beast receive loop are measured only through the manual smoke tool.
-- Targets from the plan (P99): JSON parse ≤ 5 µs, normalization ≤ 2 µs,
-  callback dispatch ≤ 1 µs, end-to-end local processing P99 ≤ 20 µs /
-  P99.9 ≤ 100 µs. These should be wired into a P99 histogram benchmark (the
-  current benchmark reports mean/median per iteration via Google Benchmark).
+- Normalization (building the typed values) is folded into `parse_tick`; there
+  is no separate ≤ 2 µs measurement because value construction happens inside
+  the parser with no extra pass.
