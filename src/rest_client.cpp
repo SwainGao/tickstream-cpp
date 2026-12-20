@@ -580,6 +580,10 @@ Result<TickPage> RestClient::get_ticks(const TickQuery& query) const {
       out.has_window = true;
       if (auto v = detail::get_int_field(win, "start")) out.window_start = *v;
       if (auto v = detail::get_int_field(win, "end")) out.window_end = *v;
+    } else if (auto vs = detail::get_int_field(root, "start")) {
+      out.has_window = true;
+      out.window_start = *vs;
+      if (auto ve = detail::get_int_field(root, "end")) out.window_end = *ve;
     }
     detail::parse_recent_ticks(detail::field_or(root, "ticks"), out.rows);
   } catch (const simdjson::simdjson_error& e) {
@@ -693,8 +697,8 @@ Result<BookHistory> RestClient::get_history_book(const BookHistoryQuery& query) 
 Result<OptionChainResult> RestClient::get_option_chain(std::string_view underlying) const {
   OptionChainResult out;
   QueryBuilder q;
-  q.add("underlying", underlying);
-  auto resp = impl_->get("/options", q, true, out.meta);
+  q.add("symbol", underlying);
+  auto resp = impl_->get("/options/chain", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
   simdjson::padded_string padded;

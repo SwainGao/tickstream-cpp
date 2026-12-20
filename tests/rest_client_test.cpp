@@ -268,7 +268,7 @@ TEST_F(RestClientTest, GetOptionChain) {
   EXPECT_DOUBLE_EQ(r1.iv_error.value(), 100.0);
   EXPECT_FALSE(r1.volume.has_value());
   EXPECT_EQ(transport_->requests.back().url,
-            "https://api.tick-stream.xyz/v1/options?underlying=QQQ");
+            "https://api.tick-stream.xyz/v1/options/chain?symbol=QQQ");
 }
 
 TEST_F(RestClientTest, GetOptionRowsGreeksHistory) {
@@ -421,6 +421,43 @@ TEST_F(RestClientTest, InvalidJsonIsParseError) {
   ASSERT_FALSE(res.ok());
   EXPECT_EQ(res.error().category, ErrorCategory::Parse);
   EXPECT_EQ(res.error().code, "parse_error");
+}
+
+TEST_F(RestClientTest, OfficialErrorCodesMatrix) {
+  struct Case {
+    const char* fixture;
+    long status;
+    const char* code;
+    long long retry_after;
+  };
+  const Case cases[] = {
+      {"err_missing_symbol.json", 400, "missing_symbol", -1},
+      {"err_bad_range.json", 400, "bad_range", -1},
+      {"err_unauthorized.json", 401, "unauthorized", -1},
+      {"err_options_plan_required.json", 403, "options_plan_required", -1},
+      {"err_no_data.json", 404, "no_data", -1},
+      {"err_chain_loading.json", 503, "chain_loading", 60},
+      {"err_rate_limited.json", 429, "rate_limited", -1},
+      {"err_read_failed.json", 500, "read_failed", -1},
+  };
+  for (const auto& c : cases) {
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (c.retry_after > 0) headers.emplace_back("retry-after", std::to_string(c.retry_after));
+    reply(c.status, read_fixture(c.fixture), headers);
+    auto client = make_client();
+    auto res = client.get_quote("ES");
+    ASSERT_FALSE(res.ok()) << c.fixture;
+    EXPECT_EQ(res.error().category, ErrorCategory::Api) << c.fixture;
+    EXPECT_EQ(res.error().http_status, c.status) << c.fixture;
+    EXPECT_EQ(res.error().code, c.code) << c.fixture;
+    EXPECT_FALSE(res.error().message.empty()) << c.fixture;
+    if (c.retry_after > 0) {
+      ASSERT_TRUE(res.error().retry_after_seconds.has_value()) << c.fixture;
+      EXPECT_EQ(*res.error().retry_after_seconds, c.retry_after) << c.fixture;
+    } else {
+      EXPECT_FALSE(res.error().retry_after_seconds.has_value()) << c.fixture;
+    }
+  }
 }
 
 TEST_F(RestClientTest, RawBodyPreservedOnSuccess) {

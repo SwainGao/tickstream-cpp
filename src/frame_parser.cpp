@@ -84,6 +84,22 @@ inline bool is_8digits(std::uint64_t v) {
   return (((v + 0x4646464646464646ULL) | (v - 0x3030303030303030ULL)) & 0x8080808080808080ULL) == 0;
 }
 
+inline std::uint32_t load_u32(const char* p) {
+  std::uint32_t v;
+  std::memcpy(&v, p, 4);
+  return v;
+}
+
+inline bool is_4digits(std::uint32_t v) {
+  return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0;
+}
+
+inline std::uint32_t parse_4digits(std::uint32_t v) {
+  v -= 0x30303030u;
+  return ((v & 0xFFu) * 1000u) + (((v >> 8) & 0xFFu) * 100u) +
+         (((v >> 16) & 0xFFu) * 10u) + ((v >> 24) & 0xFFu);
+}
+
 inline std::uint64_t parse_8digits(std::uint64_t v) {
   const std::uint64_t mask = 0x000000FF000000FFULL;
   const std::uint64_t mul1 = 0x000F424000000064ULL;
@@ -124,7 +140,16 @@ inline void consume_digits(const char*& p, const char* e, int limit, std::uint64
 }
 
 
-inline bool fast_double(const char*& p, const char* e, double& out) {
+inline std::uint64_t nondigit_mask(std::uint64_t v) {
+  return ((v ^ 0x3030303030303030ULL) + 0x7676767676767676ULL) & 0x8080808080808080ULL;
+}
+
+inline std::uint64_t pad_digits_tail(std::uint64_t v, int k) {
+  const std::uint64_t keep = (k >= 8) ? ~0ULL : ((1ULL << (k * 8)) - 1ULL);
+  return (v & keep) | (0x3030303030303030ULL & ~keep);
+}
+
+inline bool slow_double(const char*& p, const char* e, double& out) {
   const char* start = p;
   bool neg = false;
   if (p < e && (*p == '-' || *p == '+')) {
@@ -149,7 +174,7 @@ inline bool fast_double(const char*& p, const char* e, double& out) {
     is_float = true;
     ++p;
     consume_digits(p, e, 9, frac, frac_digits);
-    while (p < e && is_digit(*p)) ++p;  // extra precision digits beyond 9
+    while (p < e && is_digit(*p)) ++p;
   }
   if (p < e && (*p == 'e' || *p == 'E')) {
     p = start;
@@ -158,15 +183,88 @@ inline bool fast_double(const char*& p, const char* e, double& out) {
     p = res.ptr;
     return true;
   }
-  static constexpr double kInvPow10[] = {1.0,      1e-1,     1e-2,     1e-3,     1e-4,
-                                         1e-5,     1e-6,     1e-7,     1e-8,     1e-9};
+  static constexpr double kInvPow10[] = {1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9};
   double value = static_cast<double>(mant);
   if (is_float) value += static_cast<double>(frac) * kInvPow10[frac_digits];
   out = neg ? -value : value;
   return true;
 }
 
-bool parse_int_from_chars(const char*& p, const char* e, std::int64_t& out) {
+// Branch-lean scanner: reads up to 8 digit bytes at once via a SWAR digit mask.
+inline bool fast_double(const char*& p, const char* e, double& out) {
+  const char* start = p;
+  bool neg = false;
+  if (p < e && (*p == '-' || *p == '+')) {
+    neg = (*p == '-');
+    ++p;
+  }
+  if (p + 8 > e) {
+    p = start;
+    return slow_double(p, e, out);
+  }
+  static constexpr double kPow10[] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
+  static constexpr double kInvPow10_8[] = {1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1};
+
+  double value = 0.0;
+  int digits = 0;
+  for (;;) {
+    if (p + 8 > e) {
+      p = start;
+      return slow_double(p, e, out);
+    }
+    const std::uint64_t v = load_u64(p);
+    const std::uint64_t m = nondigit_mask(v);
+    const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
+    if (k == 0) break;
+    if (k == 8) {
+      value = value * 1e8 + static_cast<double>(parse_8digits(v));
+      digits += 8;
+      p += 8;
+      continue;
+    }
+    const double padded_value = static_cast<double>(parse_8digits(pad_digits_tail(v, k)));
+    value = value * kPow10[k] + padded_value * kInvPow10_8[k];
+    digits += k;
+    p += k;
+    break;
+  }
+  if (digits == 0) {
+    p = start;
+    return slow_double(p, e, out);
+  }
+  if (p < e && *p == '.') {
+    ++p;
+    if (p + 8 <= e) {
+      const std::uint64_t v = load_u64(p);
+      const std::uint64_t m = nondigit_mask(v);
+      const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
+      if (k > 0) {
+        // padding the tail gives F * 10^(8-k); F * 10^-k == padded * 10^-8
+        value += static_cast<double>(parse_8digits(pad_digits_tail(v, k))) * 1e-8;
+        p += k;
+        while (p < e && is_digit(*p)) ++p;
+      }
+    } else {
+      double tail = 0.0;
+      int frac_digits = 0;
+      while (p < e && is_digit(*p)) {
+        if (frac_digits < 9) tail = tail * 10.0 + static_cast<double>(*p - '0');
+        ++frac_digits;
+        ++p;
+      }
+      static constexpr double kInv[] = {1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9};
+      value += tail * kInv[frac_digits < 9 ? frac_digits : 9];
+    }
+  }
+  if (p < e && (*p == 'e' || *p == 'E')) {
+    p = start;
+    return slow_double(p, e, out);
+  }
+  out = neg ? -value : value;
+  return true;
+}
+
+bool parse_int_slow(const char*& p, const char* e, std::int64_t& out) {
   const char* start = p;
   bool neg = false;
   if (p < e && (*p == '-' || *p == '+')) {
@@ -209,6 +307,8 @@ bool parse_int_from_chars(const char*& p, const char* e, std::int64_t& out) {
 // The on-demand traversal per level costs ~35ns each; slicing the array once
 // and scanning the two numbers with std::from_chars keeps a 400-level book
 // frame in the low microseconds.
+inline bool parse_int_fast(const char*& p, const char* e, std::int64_t& out);
+
 bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
   count = 0;
   array arr;
@@ -241,7 +341,7 @@ bool parse_levels(value v, std::vector<Level>& out, std::size_t& count) {
     ++p;
     skip_ws();
     std::int64_t size = 0;
-    if (!parse_int_from_chars(p, e, size)) return false;
+    if (!parse_int_fast(p, e, size)) return false;
     skip_ws();
     if (p >= e || *p != ']') return false;
     ++p;
@@ -356,6 +456,15 @@ bool parse_object(object& obj, ParsedFrame& out) {
   std::uint64_t id = 0;
   std::uint32_t count = 0;
   bool has_bids = false, has_asks = false, has_caps = false, has_subs = false;
+  bool has_welcome_caps = false, has_welcome_futures = false, has_welcome_options = false;
+  bool w_cap_ticks = false, w_cap_book = false, w_cap_l3 = false, w_cap_delayed = false;
+  double w_cap_hist = 0.0;
+  std::string_view w_futures_plan;
+  bool w_futures_delayed = false;
+  std::string_view w_options_plan;
+  std::int64_t w_options_level = 0;
+  bool w_options_chain = false, w_options_trades = false, w_options_delayed = false;
+  double w_options_hist = 0.0;
   std::size_t bids_start = 0, bids_len = 0, asks_start = 0, asks_len = 0;
   std::size_t caps_start = 0, caps_len = 0, subs_start = 0, subs_len = 0;
 
@@ -452,10 +561,58 @@ bool parse_object(object& obj, ParsedFrame& out) {
       });
     }
     if (k == "options" || k == "rows") {
-      std::size_t n = 0;
-      if (!parse_chain_rows(fv, out.chain_rows, n)) return false;
-      if (count == 0) count = static_cast<std::uint32_t>(n);
+      simdjson::ondemand::json_type jt;
+      if (fv.type().get(jt) != simdjson::SUCCESS) return false;
+      if (jt == simdjson::ondemand::json_type::array) {
+        std::size_t n = 0;
+        if (!parse_chain_rows(fv, out.chain_rows, n)) return false;
+        if (count == 0) count = static_cast<std::uint32_t>(n);
+      } else if (jt == simdjson::ondemand::json_type::object) {
+        // `welcome` carries an `options` package block.
+        object oobj;
+        if (fv.get_object().get(oobj) != simdjson::SUCCESS) return false;
+        has_welcome_options = true;
+        if (!for_each_field(oobj, [&](std::string_view ok, value& ov) -> bool {
+              if (ok == "plan") return get_sv(ov, w_options_plan);
+              if (ok == "level") {
+                std::int64_t v = 0;
+                if (!get_i64(ov, v)) return false;
+                w_options_level = v;
+                return true;
+              }
+              if (ok == "chain") return get_bool(ov, w_options_chain);
+              if (ok == "trades") return get_bool(ov, w_options_trades);
+              if (ok == "history_years") return get_double(ov, w_options_hist);
+              if (ok == "delayed") return get_bool(ov, w_options_delayed);
+              return true;
+            })) {
+          return false;
+        }
+      }
       return true;
+    }
+    if (k == "caps") {
+      object cobj;
+      if (fv.get_object().get(cobj) != simdjson::SUCCESS) return false;
+      has_welcome_caps = true;
+      return for_each_field(cobj, [&](std::string_view ck, value& cv) -> bool {
+        if (ck == "ticks") return get_bool(cv, w_cap_ticks);
+        if (ck == "book") return get_bool(cv, w_cap_book);
+        if (ck == "l3") return get_bool(cv, w_cap_l3);
+        if (ck == "delayed") return get_bool(cv, w_cap_delayed);
+        if (ck == "history_years") return get_double(cv, w_cap_hist);
+        return true;
+      });
+    }
+    if (k == "futures") {
+      object fobj;
+      if (fv.get_object().get(fobj) != simdjson::SUCCESS) return false;
+      has_welcome_futures = true;
+      return for_each_field(fobj, [&](std::string_view fk, value& fvv) -> bool {
+        if (fk == "plan") return get_sv(fvv, w_futures_plan);
+        if (fk == "delayed") return get_bool(fvv, w_futures_delayed);
+        return true;
+      });
     }
     return true;  // unknown fields are ignored (raw_json() stays available)
   });
@@ -546,8 +703,30 @@ bool parse_object(object& obj, ParsedFrame& out) {
   } else if (type == "welcome") {
     out.kind = FrameKind::Welcome;
     out.welcome.plan = plan_s;
-    if (has_caps && caps_len > 0) {
-      out.welcome.capabilities = std::span<const std::string_view>(out.views.data() + caps_start, caps_len);
+    (void)has_caps;
+    (void)caps_len;
+    (void)caps_start;
+    if (has_welcome_caps) {
+      out.welcome.has_caps = true;
+      out.welcome.caps.ticks = w_cap_ticks;
+      out.welcome.caps.book = w_cap_book;
+      out.welcome.caps.l3 = w_cap_l3;
+      out.welcome.caps.delayed = w_cap_delayed;
+      out.welcome.caps.history_years = w_cap_hist;
+    }
+    if (has_welcome_futures) {
+      out.welcome.has_futures = true;
+      out.welcome.futures.plan = w_futures_plan;
+      out.welcome.futures.delayed = w_futures_delayed;
+    }
+    if (has_welcome_options) {
+      out.welcome.has_options = true;
+      out.welcome.options.plan = w_options_plan;
+      out.welcome.options.level = static_cast<std::int32_t>(w_options_level);
+      out.welcome.options.chain = w_options_chain;
+      out.welcome.options.trades = w_options_trades;
+      out.welcome.options.history_years = w_options_hist;
+      out.welcome.options.delayed = w_options_delayed;
     }
     if (has_subs && subs_len > 0) {
       out.welcome.subscribed = std::span<const std::string_view>(out.views.data() + subs_start, subs_len);
@@ -582,6 +761,37 @@ bool parse_object(object& obj, ParsedFrame& out) {
   return true;
 }
 
+
+inline bool parse_int_fast(const char*& p, const char* e, std::int64_t& out) {
+  const char* start = p;
+  bool neg = false;
+  if (p < e && (*p == '-' || *p == '+')) {
+    neg = (*p == '-');
+    ++p;
+  }
+  if (p + 8 > e) {
+    p = start;
+    return parse_int_slow(p, e, out);
+  }
+  const std::uint64_t v = load_u64(p);
+  const std::uint64_t m = nondigit_mask(v);
+  const int k = m ? static_cast<int>(__builtin_ctzll(m) >> 3) : 8;
+  if (k == 0) {
+    p = start;
+    return parse_int_slow(p, e, out);
+  }
+  const char* after = p + k;
+  if (after < e && (*after == '.' || *after == 'e' || *after == 'E' || is_digit(*after))) {
+    p = start;
+    return parse_int_slow(p, e, out);
+  }
+  static constexpr double kInvPow10[] = {1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1};
+  const double scaled = static_cast<double>(parse_8digits(pad_digits_tail(v, k))) * kInvPow10[k];
+  const std::int64_t value = static_cast<std::int64_t>(scaled + 0.5);
+  p = after;
+  out = neg ? -static_cast<std::int64_t>(value) : static_cast<std::int64_t>(value);
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Fast path for large `book` frames.
@@ -647,7 +857,7 @@ struct JsonScanner {
   }
   bool number_int(std::int64_t& out) {
     ws();
-    return parse_int_from_chars(p, e, out);
+    return parse_int_fast(p, e, out);
   }
   bool skip_value() {
     ws();
@@ -681,26 +891,57 @@ struct JsonScanner {
   }
   bool levels_array(std::vector<Level>& levels, std::size_t& count) {
     count = 0;
-    // Compact fast path: no whitespace between tokens (the common wire form).
-    // Anything unusual falls back to the on-demand parser upstream.
+    // Lean compact path: no whitespace, at most 8 integer digits / 8 fraction
+    // digits per number, no exponents. Reading up to 8 bytes at a time is safe:
+    // the parser contract guarantees SIMDJSON_PADDING readable bytes past the end
+    // and the caller verified at least 8 padding bytes. Any unexpected form
+    // returns false and the caller falls back to the on-demand parser.
     if (p >= e || *p != '[') return false;
     ++p;
     if (p < e && *p == ']') {
       ++p;
       return true;
     }
+    static constexpr double kInvPow10[] = {1.0,      1e-1, 1e-2, 1e-3, 1e-4,
+                                           1e-5,     1e-6, 1e-7, 1e-8};
     for (;;) {
       if (p >= e || *p != '[') return false;
       ++p;
-      double price = 0;
-      if (!fast_double(p, e, price)) return false;
+      bool neg = false;
+      if (p < e && *p == '-') {
+        neg = true;
+        ++p;
+      }
+      std::uint64_t vp = load_u64(p);
+      std::uint64_t mp = nondigit_mask(vp);
+      int kp = mp ? static_cast<int>(__builtin_ctzll(mp) >> 3) : 8;
+      if (kp == 0) return false;
+      if (kp > 8) kp = 8;
+      double price = static_cast<double>(parse_8digits(pad_digits_tail(vp, kp))) * kInvPow10[8 - kp];
+      p += kp;
+      if (p < e && *p == '.') {
+        ++p;
+        const std::uint64_t vf = load_u64(p);
+        const std::uint64_t mf = nondigit_mask(vf);
+        int kf = mf ? static_cast<int>(__builtin_ctzll(mf) >> 3) : 8;
+        if (kf == 0) return false;
+        price += static_cast<double>(parse_8digits(pad_digits_tail(vf, kf))) * 1e-8;
+        p += kf;
+        while (p < e && is_digit(*p)) return false;  // >8 fraction digits: fallback
+      }
       if (p >= e || *p != ',') return false;
       ++p;
-      std::int64_t size = 0;
-      if (!parse_int_from_chars(p, e, size)) return false;
+      const std::uint64_t vs = load_u64(p);
+      const std::uint64_t ms = nondigit_mask(vs);
+      int ks = ms ? static_cast<int>(__builtin_ctzll(ms) >> 3) : 8;
+      if (ks == 0 || ks > 8) return false;
+      const double size_d =
+          static_cast<double>(parse_8digits(pad_digits_tail(vs, ks))) * kInvPow10[8 - ks];
+      p += ks;
+      if (p < e && (*p == '.' || *p == 'e' || *p == 'E')) return false;
       if (p >= e || *p != ']') return false;
       ++p;
-      levels.push_back(Level{price, size});
+      levels.push_back(Level{neg ? -price : price, static_cast<std::int64_t>(size_d + 0.5)});
       ++count;
       if (p >= e) return false;
       const char c = *p++;
@@ -711,7 +952,7 @@ struct JsonScanner {
   }
 };
 
-bool parse_book_fast(const char* data, std::size_t len, ParsedFrame& out) {
+bool parse_book_fast(const char* data, std::size_t len, std::size_t capacity, ParsedFrame& out) {
   JsonScanner s{data, data + len};
   out.clear();
   if (!s.take('{')) return false;
@@ -778,8 +1019,8 @@ FrameParser::~FrameParser() = default;
 
 bool FrameParser::parse_message(char* data, std::size_t len, std::size_t capacity,
                                 const Sink& sink, std::string& error) {
-  if (len >= 16 && std::memcmp(data, "{\"type\":\"book\"", 14) == 0) {
-    if (parse_book_fast(data, len, frame_)) {
+  if (len >= 16 && capacity >= len + 8 && std::memcmp(data, "{\"type\":\"book\"", 14) == 0) {
+    if (parse_book_fast(data, len, capacity, frame_)) {
       sink(frame_);
       return true;
     }

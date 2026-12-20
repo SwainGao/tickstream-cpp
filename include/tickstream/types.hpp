@@ -188,10 +188,37 @@ struct FlashEvent {
   std::string_view raw_json() const noexcept { return raw; }
 };
 
-/// First frame after connecting: plan, capabilities and already-subscribed symbols.
+struct WelcomeCaps {
+  bool ticks = false;
+  bool book = false;
+  bool l3 = false;
+  bool delayed = false;
+  double history_years = 0.0;
+};
+
+struct WelcomeFutures {
+  std::string_view plan;
+  bool delayed = false;
+};
+
+struct WelcomeOptions {
+  std::string_view plan;
+  std::int32_t level = 0;
+  bool chain = false;
+  bool trades = false;
+  double history_years = 0.0;
+  bool delayed = false;
+};
+
+/// First frame after connecting: plan, package capabilities and already-subscribed symbols.
 struct Welcome {
   std::string_view plan;
-  std::span<const std::string_view> capabilities;
+  bool has_caps = false;
+  WelcomeCaps caps;
+  bool has_futures = false;
+  WelcomeFutures futures;
+  bool has_options = false;
+  WelcomeOptions options;
   std::span<const std::string_view> subscribed;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }

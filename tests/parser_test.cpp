@@ -263,12 +263,21 @@ TEST(Parser, Welcome) {
       [&](const ParsedFrame& f) {
         EXPECT_EQ(f.kind, FrameKind::Welcome);
         EXPECT_EQ(f.welcome.plan, "realtime");
-        ASSERT_EQ(f.welcome.capabilities.size(), 2u);
-        EXPECT_EQ(f.welcome.capabilities[0], "ticks");
-        EXPECT_EQ(f.welcome.capabilities[1], "book");
-        ASSERT_EQ(f.welcome.subscribed.size(), 2u);
+        ASSERT_TRUE(f.welcome.has_caps);
+        EXPECT_TRUE(f.welcome.caps.ticks);
+        EXPECT_FALSE(f.welcome.caps.book);
+        EXPECT_FALSE(f.welcome.caps.l3);
+        EXPECT_FALSE(f.welcome.caps.delayed);
+        EXPECT_DOUBLE_EQ(f.welcome.caps.history_years, 1.0);
+        ASSERT_TRUE(f.welcome.has_futures);
+        EXPECT_EQ(f.welcome.futures.plan, "realtime");
+        EXPECT_FALSE(f.welcome.futures.delayed);
+        ASSERT_TRUE(f.welcome.has_options);
+        EXPECT_EQ(f.welcome.options.plan, "none");
+        EXPECT_EQ(f.welcome.options.level, 0);
+        EXPECT_DOUBLE_EQ(f.welcome.options.history_years, 0.0);
+        ASSERT_EQ(f.welcome.subscribed.size(), 1u);
         EXPECT_EQ(f.welcome.subscribed[0], "ES");
-        EXPECT_EQ(f.welcome.subscribed[1], "NQ");
       },
       err))
       << err;
@@ -424,6 +433,104 @@ TEST(Parser, ReuseClearsStateBetweenFrames) {
         err))
         << err;
   }
+}
+
+TEST(Parser, ExtraControlFrames) {
+  {
+    auto buf = load("warning_option_tape_lagged.json");
+    FrameParser parser;
+    std::string err;
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          EXPECT_EQ(f.kind, FrameKind::Warning);
+          EXPECT_EQ(f.warning.code, "option_tape_lagged");
+          EXPECT_EQ(f.warning.dropped, 42);
+        },
+        err))
+        << err;
+  }
+  {
+    auto buf = load("error_unknown_symbol.json");
+    FrameParser parser;
+    std::string err;
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          EXPECT_EQ(f.kind, FrameKind::Error);
+          EXPECT_EQ(f.error.code, "unknown_symbol");
+          EXPECT_EQ(f.error.message, "ZZZZ is not a streamable symbol");
+        },
+        err))
+        << err;
+  }
+  {
+    auto buf = load("error_symbol_limit.json");
+    FrameParser parser;
+    std::string err;
+    ASSERT_TRUE(parser.parse_message(
+        const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+        [&](const ParsedFrame& f) {
+          EXPECT_EQ(f.kind, FrameKind::Error);
+          EXPECT_EQ(f.error.code, "symbol_limit_reached");
+        },
+        err))
+        << err;
+  }
+}
+
+TEST(Parser, BookNumberFormats) {
+  // Exercises the SWAR digit scanner: whole numbers, negatives, short/long fractions,
+  // 8-digit chunk, exponent fallback and whitespace fallback.
+  const std::string json =
+      R"({"type":"book","symbol":"ES","bids":[[12345678,10],[5300.25,0],[1.5,123]],"asks":[[5300.125,7],[-19.75,3],[2.12345678,99]],"imbalance":-0.5,"ts":1749556800})";
+  simdjson::padded_string buf(json);
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](const ParsedFrame& f) {
+        EXPECT_EQ(f.kind, FrameKind::Book);
+        ASSERT_EQ(f.book.bids.size(), 3u);
+        ASSERT_EQ(f.book.asks.size(), 3u);
+        EXPECT_DOUBLE_EQ(f.book.bids[0].price, 12345678.0);
+        EXPECT_EQ(f.book.bids[0].size, 10);
+        EXPECT_DOUBLE_EQ(f.book.bids[1].price, 5300.25);
+        EXPECT_DOUBLE_EQ(f.book.bids[2].price, 1.5);
+        EXPECT_EQ(f.book.bids[2].size, 123);
+        EXPECT_DOUBLE_EQ(f.book.asks[0].price, 5300.125);
+        EXPECT_EQ(f.book.asks[0].size, 7);
+        EXPECT_DOUBLE_EQ(f.book.asks[1].price, -19.75);
+        EXPECT_EQ(f.book.asks[1].size, 3);
+        EXPECT_NEAR(f.book.asks[2].price, 2.12345678, 1e-9);
+        EXPECT_EQ(f.book.asks[2].size, 99);
+        EXPECT_DOUBLE_EQ(f.book.imbalance, -0.5);
+        EXPECT_EQ(f.book.ts, 1749556800);
+      },
+      err))
+      << err;
+}
+
+TEST(Parser, PrettyPrintedBookFallsBack) {
+  // Whitespace breaks the compact fast path; the on-demand parser must handle it.
+  const std::string json =
+      "{ \"type\" : \"book\", \"symbol\": \"ES\", \"bids\": [ [ 100.5 , 2 ] ], \"asks\": [ [ 101.0 , 1 ] ], \"imbalance\": 0.1, \"ts\": 5 }";
+  simdjson::padded_string buf(json);
+  FrameParser parser;
+  std::string err;
+  ASSERT_TRUE(parser.parse_message(
+      const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
+      [&](const ParsedFrame& f) {
+        EXPECT_EQ(f.kind, FrameKind::Book);
+        ASSERT_EQ(f.book.bids.size(), 1u);
+        EXPECT_DOUBLE_EQ(f.book.bids[0].price, 100.5);
+        EXPECT_EQ(f.book.bids[0].size, 2);
+        EXPECT_DOUBLE_EQ(f.book.asks[0].price, 101.0);
+        EXPECT_DOUBLE_EQ(f.book.imbalance, 0.1);
+        EXPECT_EQ(f.book.ts, 5);
+      },
+      err))
+      << err;
 }
 
 TEST(Parser, LargeBookFrame) {

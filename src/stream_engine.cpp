@@ -235,9 +235,13 @@ void StreamEngine::on_text(std::string_view message) {
   FrameParser::Sink sink = [this](ParsedFrame& frame) { dispatch_frame(frame); };
   if (!parser_.parse_message(buffer_.data(), message.size(), buffer_.size(), sink, error)) {
     ++stats_.parse_errors;
+    std::string detail = error;
+    detail += ": ";
+    const std::size_t snippet = std::min<std::size_t>(message.size(), 300);
+    detail.append(message.data(), snippet);
     StreamError err;
     err.code = "parse_error";
-    err.message = error;
+    err.message = std::move(detail);
     if (hooks_.on_error) hooks_.on_error(err);
   }
 }

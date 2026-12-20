@@ -1,1 +1,1 @@
-{"type":"welcome","plan":"realtime","capabilities":["ticks","book"],"subscribed":["ES","NQ"]}
+{"type":"welcome","plan":"realtime","caps":{"ticks":true,"book":false,"l3":false,"delayed":false,"history_years":1.0},"futures":{"plan":"realtime","delayed":false},"options":{"plan":"none","level":0,"chain":false,"trades":false,"history_years":0.0,"delayed":false},"subscribed":["ES"]}
