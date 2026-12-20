@@ -356,6 +356,8 @@ TEST_F(RestClientTest, ApiErrorEnvelopePreserved) {
   EXPECT_EQ(e.code, "request_type_not_in_plan");
   EXPECT_EQ(e.message, "'trade_quote' needs Options Pro ($119/mo)");
   EXPECT_EQ(e.requires_plan, "options_p3");
+  ASSERT_EQ(e.your_request_types.size(), 1u);
+  EXPECT_EQ(e.your_request_types[0], "chain");
 }
 
 TEST_F(RestClientTest, RetryAfterOnHistoryBusy) {
@@ -458,6 +460,60 @@ TEST_F(RestClientTest, OfficialErrorCodesMatrix) {
       EXPECT_FALSE(res.error().retry_after_seconds.has_value()) << c.fixture;
     }
   }
+}
+
+TEST_F(RestClientTest, Retries5xxWhenConfigured) {
+  int calls = 0;
+  transport_->handler = [&](const HttpRequest&) -> Result<Reply> {
+    ++calls;
+    if (calls == 1) return Reply{503, {{"retry-after", "0"}}, "busy"};
+    return Reply{200, {}, read_fixture("quote.json")};
+  };
+  RestConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.max_retries = 1;
+  cfg.retry_delay = std::chrono::milliseconds(1);
+  RestClient client(cfg, transport_);
+  auto res = client.get_quote("ES");
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(calls, 2);
+  EXPECT_EQ(res.value().symbol, "ES");
+}
+
+TEST_F(RestClientTest, DoesNotRetry4xx) {
+  int calls = 0;
+  transport_->handler = [&](const HttpRequest&) -> Result<Reply> {
+    ++calls;
+    return Reply{403, {}, read_fixture("errors.json")};
+  };
+  RestConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.max_retries = 3;
+  cfg.retry_delay = std::chrono::milliseconds(1);
+  RestClient client(cfg, transport_);
+  auto res = client.get_quote("ES");
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(res.error().code, "request_type_not_in_plan");
+}
+
+TEST_F(RestClientTest, RetriesTransportFailureWhenConfigured) {
+  int calls = 0;
+  transport_->handler = [&](const HttpRequest&) -> Result<Reply> {
+    ++calls;
+    if (calls == 1) {
+      return Error{ErrorCategory::Transport, 0, "network_error", "reset", "", std::nullopt, {}};
+    }
+    return Reply{200, {}, read_fixture("quote.json")};
+  };
+  RestConfig cfg;
+  cfg.api_key = "sk_test_key";
+  cfg.max_retries = 1;
+  cfg.retry_delay = std::chrono::milliseconds(1);
+  RestClient client(cfg, transport_);
+  auto res = client.get_quote("ES");
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(calls, 2);
 }
 
 TEST_F(RestClientTest, RawBodyPreservedOnSuccess) {

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -364,64 +366,81 @@ class RestClientImpl {
     req.headers.emplace_back("Accept", "application/json");
     req.headers.emplace_back("User-Agent", std::string("tickstream-cpp/") + version());
 
-    auto result = transport_->perform(req);
-    if (!result.ok()) return result.error();
-    HttpResponse& resp = result.value();
-    meta.status = static_cast<int>(resp.status);
-    for (const auto& [name, value] : resp.headers) {
-      if (name == "retry-after") {
-        char* end = nullptr;
-        const long long v = std::strtoll(value.c_str(), &end, 10);
-        if (end != value.c_str()) meta.retry_after_seconds = v;
-      } else if (name == "x-history-clamped") {
-        meta.history_clamped = (value == "true" || value == "1");
-      } else if (name == "x-history-years") {
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(value.c_str(), &end, 10);
-        if (end != value.c_str()) meta.history_years = static_cast<std::uint32_t>(v);
-      } else if (name == "x-end-clamped") {
-        meta.end_clamped = value;
-      }
-    }
-    if (resp.status >= 400) {
-      Error err;
-      err.category = ErrorCategory::Api;
-      err.http_status = static_cast<int>(resp.status);
-      err.retry_after_seconds = meta.retry_after_seconds;
-      err.code = "http_" + std::to_string(resp.status);
-      std::string_view body_view = resp.body;
-      if (body_view.size() > 300) body_view = body_view.substr(0, 300);
-      err.message.assign(body_view);
-      try {
-        parser p;
-        simdjson::padded_string padded(resp.body);
-        auto parsed = p.parse(padded);
-        element root;
-        bool have_root = false;
-        if (!parsed.error()) {
-          root = parsed.value();
-          have_root = true;
+    for (std::uint32_t attempt = 0;; ++attempt) {
+      auto result = transport_->perform(req);
+      if (!result.ok()) {
+        if (attempt < config_.max_retries && result.error().category == ErrorCategory::Transport) {
+          std::this_thread::sleep_for(config_.retry_delay * static_cast<int>(attempt + 1));
+          continue;
         }
-        if (have_root) {
-          element err_obj;
-          if (lookup(root, "error", err_obj) && err_obj.is_object()) {
-            element sub;
-            if (lookup(err_obj, "code", sub)) {
-              if (auto s = dom_string(sub)) err.code = *s;
-            }
-            if (lookup(err_obj, "message", sub)) {
-              if (auto s = dom_string(sub)) err.message = *s;
-            }
-            if (lookup(err_obj, "requires", sub)) {
-              if (auto s = dom_string(sub)) err.requires_plan = *s;
+        return result.error();
+      }
+      HttpResponse& resp = result.value();
+      meta = RestMeta{};
+      meta.status = static_cast<int>(resp.status);
+      for (const auto& [name, value] : resp.headers) {
+        if (name == "retry-after") {
+          char* end = nullptr;
+          const long long v = std::strtoll(value.c_str(), &end, 10);
+          if (end != value.c_str()) meta.retry_after_seconds = v;
+        } else if (name == "x-history-clamped") {
+          meta.history_clamped = (value == "true" || value == "1");
+        } else if (name == "x-history-years") {
+          char* end = nullptr;
+          const unsigned long v = std::strtoul(value.c_str(), &end, 10);
+          if (end != value.c_str()) meta.history_years = static_cast<std::uint32_t>(v);
+        } else if (name == "x-end-clamped") {
+          meta.end_clamped = value;
+        }
+      }
+      if (resp.status >= 500 && attempt < config_.max_retries) {
+        auto delay = config_.retry_delay * static_cast<int>(attempt + 1);
+        if (meta.retry_after_seconds && *meta.retry_after_seconds > 0) {
+          delay = std::chrono::seconds(*meta.retry_after_seconds);
+        }
+        std::this_thread::sleep_for(delay);
+        continue;
+      }
+      if (resp.status >= 400) {
+        Error err;
+        err.category = ErrorCategory::Api;
+        err.http_status = static_cast<int>(resp.status);
+        err.retry_after_seconds = meta.retry_after_seconds;
+        err.code = "http_" + std::to_string(resp.status);
+        std::string_view body_view = resp.body;
+        if (body_view.size() > 300) body_view = body_view.substr(0, 300);
+        err.message.assign(body_view);
+        try {
+          parser p;
+          simdjson::padded_string padded(resp.body);
+          auto parsed = p.parse(padded);
+          if (!parsed.error()) {
+            element root = parsed.value();
+            element err_obj;
+            if (lookup(root, "error", err_obj) && err_obj.is_object()) {
+              element sub;
+              if (lookup(err_obj, "code", sub)) {
+                if (auto s = dom_string(sub)) err.code = *s;
+              }
+              if (lookup(err_obj, "message", sub)) {
+                if (auto s = dom_string(sub)) err.message = *s;
+              }
+              if (lookup(err_obj, "requires", sub)) {
+                if (auto s = dom_string(sub)) err.requires_plan = *s;
+              }
+              if (lookup(err_obj, "your_request_types", sub)) {
+                for_each_array(sub, [&](const element& item) {
+                  if (auto s = dom_string(item)) err.your_request_types.push_back(*s);
+                });
+              }
             }
           }
+        } catch (...) {
         }
-      } catch (...) {
+        return err;
       }
-      return err;
+      return resp;
     }
-    return resp;
   }
 
  private:
@@ -432,7 +451,7 @@ class RestClientImpl {
 namespace {
 
 Error parse_failure(const std::string& why) {
-  return Error{ErrorCategory::Parse, 0, "parse_error", why, "", std::nullopt};
+  return Error{ErrorCategory::Parse, 0, "parse_error", why, "", std::nullopt, {}};
 }
 
 }  // namespace

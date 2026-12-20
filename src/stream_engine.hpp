@@ -19,6 +19,8 @@ struct EngineHooks {
   std::function<void()> connect;
   std::function<void(std::chrono::milliseconds delay)> schedule_connect;
   std::function<void(std::chrono::milliseconds delay)> schedule_ping;
+  std::function<void(std::chrono::milliseconds delay)> schedule_liveness;
+  std::function<void()> close_transport;
   std::function<std::chrono::steady_clock::time_point()> now;
   std::function<void(const ConnectionEvent&)> on_connection;
   std::function<void(ParsedFrame&)> on_frame;
@@ -40,12 +42,13 @@ class StreamEngine {
   void unsubscribe(SubscriptionId id);
 
   void on_opened();
-  void on_open_failed();
-  void on_closed();
+  void on_open_failed(std::string_view reason);
+  void on_closed(int close_code, std::string_view reason);
   void on_text(std::string_view message);
 
   void on_ping_due();
   void on_connect_due();
+  void on_liveness_due();
 
   void note_handler_exception();
   const StreamStats& stats() const noexcept { return stats_; }
@@ -62,6 +65,7 @@ class StreamEngine {
   void send_subscribe(const Sub& sub);
   void send_unsubscribe(const Sub& sub);
   void schedule_reconnect();
+  void handle_disconnect(int close_code, std::string_view reason);
   void dispatch_frame(ParsedFrame& frame);
 
   StreamConfig config_;
@@ -75,6 +79,9 @@ class StreamEngine {
   std::chrono::steady_clock::time_point ping_sent_at_{};
   std::uint32_t attempt_ = 0;
   std::uint32_t failures_ = 0;
+  std::uint64_t rng_state_ = 0x9e3779b97f4a7c15ULL;
+  std::string reason_buf_;
+  bool activity_since_liveness_check_ = false;
   bool started_ = false;
   bool stopped_ = false;
   bool connected_ = false;

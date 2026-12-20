@@ -24,9 +24,10 @@ case "${1:-release}" in
     ;;
   bench)
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-    cmake --build build -j --target tickstream_bench tickstream_latency_bench
+    cmake --build build -j --target tickstream_bench tickstream_latency_bench tickstream_multi_conn_bench
     ./build/benchmarks/tickstream_bench --benchmark_min_time=0.2s
     ./build/benchmarks/tickstream_latency_bench
+    ./build/benchmarks/tickstream_multi_conn_bench
     ;;
   *)
     echo "usage: $0 release|san|tsan|bench" >&2

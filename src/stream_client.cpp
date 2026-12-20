@@ -65,25 +65,47 @@ std::string upper_ascii(std::string_view s) {
 class StreamClientImpl {
  public:
   StreamClientImpl(StreamConfig config, StreamHandlers handlers)
-      : cfg_(std::move(config)), handlers_(std::move(handlers)) {}
-
-  ~StreamClientImpl() { stop(); }
-
-  void start() {
-    if (thread_.joinable()) return;
+      : cfg_(std::move(config)), handlers_(std::move(handlers)) {
     if (cfg_.api_key.empty()) {
       const char* env = std::getenv("TICKSTREAM_API_KEY");
       if (env) cfg_.api_key = env;
     }
-    if (cfg_.api_key.empty()) {
-      start_error_ = "missing api_key (and TICKSTREAM_API_KEY is not set)";
-      return;
-    }
     ssl_ctx_.set_default_verify_paths();
     ssl_ctx_.set_verify_mode(ssl::verify_peer);
+    ca_error_.clear();
+    if (!cfg_.ca_file.empty()) {
+      boost::system::error_code ec;
+      ssl_ctx_.load_verify_file(cfg_.ca_file, ec);
+      if (ec) ca_error_ = "cannot load ca_file: " + ec.message();
+    }
+  }
+
+  ~StreamClientImpl() { stop(); }
+
+  void start() {
+    if (thread_.joinable()) return;  // already running
+    if (!ca_error_.empty()) {
+      report_config_error(ca_error_);
+      return;
+    }
+    if (cfg_.api_key.empty()) {
+      report_config_error("missing api_key (and TICKSTREAM_API_KEY is not set)");
+      return;
+    }
+    if (stopped_) {
+      io_.restart();
+      stopped_ = false;
+      published_stats_ = StreamStats{};
+      write_queue_.clear();
+      write_in_progress_ = false;
+    }
     engine_ = std::make_unique<StreamEngine>(cfg_, make_hooks());
     asio::post(io_, [this] { engine_->start(); });
-    thread_ = std::thread([this] { io_.run(); });
+    thread_ = std::thread([this] {
+      io_thread_id_ = std::this_thread::get_id();
+      io_.run();
+      io_thread_id_ = std::thread::id{};
+    });
   }
 
   SubscriptionId subscribe(Channel channel, std::span<const std::string_view> symbols) {
@@ -113,14 +135,13 @@ class StreamClientImpl {
 
   void stop() {
     if (!thread_.joinable()) return;
-    asio::post(io_, [this] {
-      stopped_ = true;
-      if (engine_) engine_->stop();
-      reconnect_timer_.cancel();
-      ping_timer_.cancel();
-      close_transport();
-      work_.reset();
-    });
+    if (std::this_thread::get_id() == io_thread_id_) {
+      // Called from inside a handler on the I/O thread: request shutdown without
+      // joining ourselves; the thread exits once the handler returns.
+      begin_shutdown();
+      return;
+    }
+    asio::post(io_, [this] { begin_shutdown(); });
     thread_.join();
   }
 
@@ -146,6 +167,13 @@ class StreamClientImpl {
         if (!ec && engine_) engine_->on_ping_due();
       });
     };
+    hooks.schedule_liveness = [this](std::chrono::milliseconds delay) {
+      liveness_timer_.expires_after(delay);
+      liveness_timer_.async_wait([this](beast::error_code ec) {
+        if (!ec && engine_) engine_->on_liveness_due();
+      });
+    };
+    hooks.close_transport = [this] { close_transport(); };
     hooks.now = [] { return std::chrono::steady_clock::now(); };
     hooks.on_connection = [this](const ConnectionEvent& ev) { invoke([&] { call_handler(handlers_.on_connection, ev); }); };
     hooks.on_frame = [this](ParsedFrame& frame) { dispatch_frame(frame); };
@@ -208,6 +236,28 @@ class StreamClientImpl {
     }
   }
 
+  void report_config_error(const std::string& message) {
+    StreamError err;
+    err.code = "config_error";
+    err.message = message;
+    if (handlers_.on_error) {
+      try {
+        handlers_.on_error(err);
+      } catch (...) {
+      }
+    }
+  }
+
+  void begin_shutdown() {
+    stopped_ = true;
+    if (engine_) engine_->stop();
+    reconnect_timer_.cancel();
+    ping_timer_.cancel();
+    liveness_timer_.cancel();
+    close_transport();
+    work_.reset();
+  }
+
   void publish_stats() {
     if (!engine_) return;
     std::lock_guard<std::mutex> lock(stats_mu_);
@@ -242,14 +292,14 @@ class StreamClientImpl {
                                                                         tcp::resolver::results_type results) {
       if (stopped_) return;
       if (ec) {
-        handle_connect_failed();
+        handle_connect_failed(ec.message());
         return;
       }
       beast::get_lowest_layer(ws).async_connect(
           results, [this, &ws](beast::error_code ec2, const tcp::endpoint&) {
             if (stopped_) return;
             if (ec2) {
-              handle_connect_failed();
+              handle_connect_failed(ec2.message());
               return;
             }
             continue_handshake(ws);
@@ -265,7 +315,7 @@ class StreamClientImpl {
       ws.next_layer().async_handshake(ssl::stream_base::client, [this, &ws](beast::error_code ec) {
         if (stopped_) return;
         if (ec) {
-          handle_connect_failed();
+          handle_connect_failed(ec.message());
           return;
         }
         websocket_handshake(ws);
@@ -279,8 +329,10 @@ class StreamClientImpl {
   void websocket_handshake(Ws& ws) {
     const StreamConfig& cfg = engine_->config();
     const std::string ua = cfg.user_agent.empty() ? (std::string("tickstream-cpp/") + version()) : cfg.user_agent;
-    ws.set_option(websocket::stream_base::decorator([ua](websocket::request_type& req) {
+    const auto extra = cfg.extra_headers;
+    ws.set_option(websocket::stream_base::decorator([ua, extra](websocket::request_type& req) {
       req.set(boost::beast::http::field::user_agent, ua);
+      for (const auto& kv : extra) req.set(kv.first, kv.second);
     }));
     std::string host = cfg.host;
     if ((cfg.tls && cfg.port != 443) || (!cfg.tls && cfg.port != 80)) {
@@ -291,7 +343,7 @@ class StreamClientImpl {
     ws.async_handshake(host, target, [this, &ws](beast::error_code ec) {
       if (stopped_) return;
       if (ec) {
-        handle_connect_failed();
+        handle_connect_failed(ec.message());
         return;
       }
       handle_opened(ws);
@@ -311,7 +363,7 @@ class StreamClientImpl {
     ws.async_read(read_buf_, [this, &ws](beast::error_code ec, std::size_t n) {
       if (stopped_) return;
       if (ec) {
-        handle_closed();
+        handle_closed(ec.message());
         return;
       }
       const auto data = read_buf_.data();
@@ -323,15 +375,15 @@ class StreamClientImpl {
     });
   }
 
-  void handle_connect_failed() {
+  void handle_connect_failed(const std::string& reason) {
     close_transport();
-    if (engine_) engine_->on_open_failed();
+    if (engine_) engine_->on_open_failed(reason);
     publish_stats();
   }
 
-  void handle_closed() {
+  void handle_closed(const std::string& reason) {
     close_transport();
-    if (engine_) engine_->on_closed();
+    if (engine_) engine_->on_closed(0, reason);
     publish_stats();
   }
 
@@ -352,6 +404,11 @@ class StreamClientImpl {
 
   void send_frame(std::string_view frame) {
     if (stopped_) return;
+    if (write_queue_.size() >= engine_->config().max_pending_writes) {
+      close_transport();
+      if (engine_) engine_->on_closed(0, "write_queue_overflow");
+      return;
+    }
     write_queue_.emplace_back(frame);
     if (!write_in_progress_) start_write();
   }
@@ -375,7 +432,7 @@ class StreamClientImpl {
       if (stopped_) return;
       write_in_progress_ = false;
       if (ec) {
-        handle_closed();
+        handle_closed(ec.message());
         return;
       }
       write_queue_.pop_front();
@@ -389,6 +446,7 @@ class StreamClientImpl {
   asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
   asio::steady_timer reconnect_timer_{io_};
   asio::steady_timer ping_timer_{io_};
+  asio::steady_timer liveness_timer_{io_};
   ssl::context ssl_ctx_{ssl::context::tls_client};
   std::unique_ptr<PlainWs> plain_;
   std::unique_ptr<TlsWs> tls_;
@@ -399,7 +457,8 @@ class StreamClientImpl {
   std::atomic<std::uint64_t> next_sub_id_{0};
   std::unique_ptr<StreamEngine> engine_;
   std::thread thread_;
-  std::string start_error_;
+  std::thread::id io_thread_id_;
+  std::string ca_error_;
   mutable std::mutex stats_mu_;
   StreamStats published_stats_;
 };

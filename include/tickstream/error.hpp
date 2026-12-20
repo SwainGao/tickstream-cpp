@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace tickstream {
 
@@ -32,6 +33,8 @@ struct Error {
   std::string requires_plan;
   /// Retry-After on an API error (e.g. 503 history_busy / chain_loading), when sent.
   std::optional<std::int64_t> retry_after_seconds;
+  /// Extra guidance from 403 envelopes (e.g. `your_request_types`), when sent.
+  std::vector<std::string> your_request_types;
 };
 
 /// Minimal outcome type: either a value or an Error.

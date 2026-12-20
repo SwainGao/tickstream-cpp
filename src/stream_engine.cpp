@@ -165,6 +165,7 @@ void StreamEngine::on_opened() {
   if (stopped_) return;
   connected_ = true;
   failures_ = 0;
+  activity_since_liveness_check_ = false;
   const bool resumed = attempt_ > 1;
   if (resumed) ++stats_.reconnects;
   if (hooks_.on_connection) {
@@ -172,13 +173,28 @@ void StreamEngine::on_opened() {
   }
   for (const Sub& sub : subs_) send_subscribe(sub);
   if (hooks_.schedule_ping) hooks_.schedule_ping(config_.ping_interval);
+  if (config_.liveness_timeout.count() > 0 && hooks_.schedule_liveness) {
+    hooks_.schedule_liveness(config_.liveness_timeout);
+  }
 }
 
-void StreamEngine::on_open_failed() {
+void StreamEngine::on_open_failed(std::string_view reason) {
+  handle_disconnect(0, reason);
+}
+
+void StreamEngine::on_closed(int close_code, std::string_view reason) {
+  handle_disconnect(close_code, reason);
+}
+
+void StreamEngine::handle_disconnect(int close_code, std::string_view reason) {
   if (stopped_) return;
   connected_ = false;
+  reason_buf_.assign(reason.data(), reason.size());
   if (hooks_.on_connection) {
-    hooks_.on_connection(ConnectionEvent{ConnectionEvent::Phase::Disconnected, false, attempt_});
+    ConnectionEvent ev{ConnectionEvent::Phase::Disconnected, false, attempt_};
+    ev.close_code = close_code;
+    ev.reason = reason_buf_;
+    hooks_.on_connection(ev);
   }
   if (!config_.auto_reconnect) {
     stopped_ = true;
@@ -187,8 +203,6 @@ void StreamEngine::on_open_failed() {
   schedule_reconnect();
 }
 
-void StreamEngine::on_closed() { on_open_failed(); }
-
 void StreamEngine::schedule_reconnect() {
   auto delay = config_.reconnect_min_backoff;
   const std::uint32_t shift = std::min<std::uint32_t>(failures_, 30);
@@ -196,9 +210,34 @@ void StreamEngine::schedule_reconnect() {
     delay *= 2;
   }
   if (delay > config_.reconnect_max_backoff) delay = config_.reconnect_max_backoff;
+  if (config_.reconnect_jitter > 0.0 && delay.count() > 0) {
+    // xorshift64* deterministic PRNG: jitter only, not security sensitive.
+    rng_state_ ^= rng_state_ >> 12;
+    rng_state_ ^= rng_state_ << 25;
+    rng_state_ ^= rng_state_ >> 27;
+    const std::uint64_t r = rng_state_ * 0x2545F4914F6CDD1DULL;
+    const double unit = static_cast<double>(r >> 11) / 9007199254740992.0;  // [0,1)
+    double jitter = std::min(1.0, std::max(0.0, config_.reconnect_jitter));
+    double factor = 1.0 - jitter * (1.0 - unit);
+    auto adjusted = std::chrono::milliseconds(static_cast<std::int64_t>(static_cast<double>(delay.count()) * factor));
+    if (adjusted.count() < 1) adjusted = std::chrono::milliseconds(1);
+    delay = adjusted;
+  }
   ++failures_;
   ++attempt_;
   if (hooks_.schedule_connect) hooks_.schedule_connect(delay);
+}
+
+void StreamEngine::on_liveness_due() {
+  if (stopped_ || !connected_) return;
+  if (config_.liveness_timeout.count() <= 0) return;
+  if (activity_since_liveness_check_) {
+    activity_since_liveness_check_ = false;
+    if (hooks_.schedule_liveness) hooks_.schedule_liveness(config_.liveness_timeout);
+    return;
+  }
+  if (hooks_.close_transport) hooks_.close_transport();
+  handle_disconnect(0, "liveness_timeout");
 }
 
 void StreamEngine::on_connect_due() {
@@ -225,6 +264,7 @@ void StreamEngine::on_ping_due() {
 
 void StreamEngine::on_text(std::string_view message) {
   if (stopped_) return;
+  activity_since_liveness_check_ = true;
   stats_.bytes_received += message.size();
   const std::size_t needed = message.size() + simdjson::SIMDJSON_PADDING;
   if (buffer_.size() < needed) buffer_.resize(needed);
@@ -249,6 +289,16 @@ void StreamEngine::on_text(std::string_view message) {
 void StreamEngine::dispatch_frame(ParsedFrame& frame) {
   ++stats_.frames_received;
   switch (frame.kind) {
+    case FrameKind::Tick: ++stats_.channel_frames[static_cast<int>(Channel::Ticks)]; break;
+    case FrameKind::Bbo:
+    case FrameKind::Book: ++stats_.channel_frames[static_cast<int>(Channel::Book)]; break;
+    case FrameKind::L3: ++stats_.channel_frames[static_cast<int>(Channel::L3)]; break;
+    case FrameKind::OptionChain: ++stats_.channel_frames[static_cast<int>(Channel::Options)]; break;
+    case FrameKind::OptionTrade: ++stats_.channel_frames[static_cast<int>(Channel::OptionTrades)]; break;
+    case FrameKind::Flash: ++stats_.channel_frames[static_cast<int>(Channel::Flash)]; break;
+    default: break;
+  }
+  switch (frame.kind) {
     case FrameKind::Ping:
       if (config_.auto_pong && hooks_.send) hooks_.send("{\"op\":\"pong\"}");
       return;
@@ -269,6 +319,7 @@ void StreamEngine::dispatch_frame(ParsedFrame& frame) {
     default:
       break;
   }
+  if (frame.kind == FrameKind::Unknown) ++stats_.unknown_frames;
   if (hooks_.on_frame) hooks_.on_frame(frame);
 }
 

@@ -3,10 +3,13 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "tickstream/types.hpp"
 
@@ -24,14 +27,43 @@ struct StreamConfig {
   bool auto_reconnect = true;
   std::chrono::milliseconds reconnect_min_backoff{1000};
   std::chrono::milliseconds reconnect_max_backoff{30000};
+  /// Fraction (0..1) of random jitter subtracted from a reconnect delay.
+  double reconnect_jitter = 0.0;
   /// Period of the client-initiated RTT probe ({"op":"ping","id":N}).
   std::chrono::milliseconds ping_interval{5000};
   bool auto_pong = true;
+  /// Maximum time without any received frame before the connection is treated
+  /// as dead and reconnected. 0 disables the check.
+  std::chrono::milliseconds liveness_timeout{45000};
+  /// Upper bound on queued outbound control frames; exceeding it drops the
+  /// connection (the reconnect re-subscribes desired state).
+  std::uint32_t max_pending_writes = 1024;
+  /// Optional custom CA bundle path (empty -> system trust store).
+  std::string ca_file;
+  /// Extra HTTP headers sent with the WebSocket upgrade request.
+  std::vector<std::pair<std::string, std::string>> extra_headers;
   std::string user_agent;
 };
 
 /// Callbacks invoked on the client's single I/O thread, in frame order.
 /// Handler strings/spans are valid only until the handler returns.
+///
+/// Threading and lifetime contract:
+///  - All callbacks (including on_connection/on_error) run on the client's I/O
+///    thread. Never block in a handler.
+///  - Objects referenced by callback arguments (string_view / span / raw_json)
+///    are valid only until the handler returns.
+///  - subscribe()/unsubscribe() are thread-safe and non-blocking; the frame is
+///    sent asynchronously. After unsubscribe() returns, data frames already in
+///    flight for that subscription may still be delivered.
+///  - subscribe() before start() returns an invalid SubscriptionId.
+///  - stop() may be called from any thread. When called from inside a handler
+///    it requests shutdown without joining (the thread exits after the handler
+///    returns); a later stop()/destructor from another thread joins it.
+///  - After stop(), start() may be called again for a fresh connection;
+///    subscriptions do not survive a stop/start cycle.
+///  - start() reports configuration errors (missing API key) synchronously via
+///    on_error with code "config_error".
 struct StreamHandlers {
   std::function<void(const Tick&)> on_tick;
   std::function<void(const Bbo&)> on_bbo;
@@ -81,9 +113,17 @@ class StreamClient {
   /// Starts the I/O thread and begins connecting. Non-blocking.
   void start();
 
-  /// Adds a subscription. Empty symbols or invalid channel/symbols produce an
+  /// Adds a subscription. Empty symbols or an invalid channel produce an
   /// invalid handle and no network traffic. Symbols are upper-cased.
   SubscriptionId subscribe(Channel channel, std::span<const std::string_view> symbols);
+
+  /// Convenience overloads.
+  SubscriptionId subscribe(Channel channel, std::initializer_list<std::string_view> symbols) {
+    return subscribe(channel, std::span<const std::string_view>(symbols.begin(), symbols.size()));
+  }
+  SubscriptionId subscribe(Channel channel, std::string_view single_symbol) {
+    return subscribe(channel, std::span<const std::string_view>(&single_symbol, 1));
+  }
 
   /// Removes a subscription. No-op for an invalid/unknown handle.
   void unsubscribe(SubscriptionId id);

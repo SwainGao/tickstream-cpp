@@ -226,6 +226,8 @@ struct Welcome {
 
 /// Acknowledgement of a subscribe/unsubscribe frame.
 struct Subscribed {
+  std::string_view channel;
+  std::span<const std::string_view> symbols;
   std::string_view raw;
   std::string_view raw_json() const noexcept { return raw; }
 };
@@ -265,8 +267,12 @@ struct Pong {
 struct ConnectionEvent {
   enum class Phase : std::uint8_t { Connecting, Connected, Disconnected };
   Phase phase = Phase::Connecting;
-  bool resumed = false;   // true when this Connected follows a reconnect
+  bool resumed = false;       // true when this Connected follows a reconnect
   std::uint32_t attempt = 0;  // connection attempt counter (1-based)
+  /// Set on Disconnected (0 when unknown: server close frames do not expose
+  /// their code through Beast). `reason` is valid only during the callback.
+  int close_code = 0;
+  std::string_view reason;
 };
 
 /// Counters maintained by the stream client.
@@ -277,6 +283,9 @@ struct StreamStats {
   std::uint64_t handler_exceptions = 0;
   std::uint64_t reconnects = 0;
   std::uint64_t lag_warnings = 0;
+  std::uint64_t unknown_frames = 0;
+  /// Frames per Channel enum value (0..5: ticks, book, l3, options, option_trades, flash).
+  std::uint64_t channel_frames[6] = {};
 };
 
 }  // namespace tickstream

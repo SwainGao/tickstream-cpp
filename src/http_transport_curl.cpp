@@ -39,15 +39,31 @@ std::size_t header_cb(char* buffer, std::size_t size, std::size_t nitems, void* 
   return len;
 }
 
+struct ThreadCurlEasy {
+  CURL* handle = nullptr;
+  ThreadCurlEasy() { handle = curl_easy_init(); }
+  ~ThreadCurlEasy() {
+    if (handle) curl_easy_cleanup(handle);
+  }
+};
+
+// One reusable easy handle per thread: keeps TCP/TLS connections alive between
+// REST calls (libcurl keeps the connection cache on the handle).
+CURL* thread_easy_handle() {
+  thread_local ThreadCurlEasy easy;
+  return easy.handle;
+}
+
 class CurlTransport final : public HttpTransport {
  public:
   explicit CurlTransport(std::chrono::milliseconds timeout) : timeout_(timeout) { ensure_curl(); }
 
   Result<HttpResponse> perform(const HttpRequest& request) override {
-    CURL* curl = curl_easy_init();
+    CURL* curl = thread_easy_handle();
     if (!curl) {
-      return Error{ErrorCategory::Transport, 0, "network_error", "curl_easy_init failed", "", std::nullopt};
+      return Error{ErrorCategory::Transport, 0, "network_error", "curl_easy_init failed", "", std::nullopt, {}};
     }
+    curl_easy_reset(curl);
     HttpResponse response;
     curl_slist* list = nullptr;
     for (const auto& h : request.headers) {
@@ -72,13 +88,12 @@ class CurlTransport final : public HttpTransport {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (list) curl_slist_free_all(list);
-    curl_easy_cleanup(curl);
 
     if (rc == CURLE_OPERATION_TIMEDOUT) {
-      return Error{ErrorCategory::Timeout, 0, "timeout", curl_easy_strerror(rc), "", std::nullopt};
+      return Error{ErrorCategory::Timeout, 0, "timeout", curl_easy_strerror(rc), "", std::nullopt, {}};
     }
     if (rc != CURLE_OK) {
-      return Error{ErrorCategory::Transport, 0, "network_error", curl_easy_strerror(rc), "", std::nullopt};
+      return Error{ErrorCategory::Transport, 0, "network_error", curl_easy_strerror(rc), "", std::nullopt, {}};
     }
     response.status = status;
     return response;

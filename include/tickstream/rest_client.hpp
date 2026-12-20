@@ -20,6 +20,10 @@ struct RestConfig {
   std::string api_key;
   std::string base_url = "https://api.tick-stream.xyz/v1";
   std::chrono::milliseconds timeout{30000};
+  /// Automatic retries for 5xx responses and transport failures (4xx is never retried).
+  std::uint32_t max_retries = 0;
+  /// Base delay between retries (Retry-After overrides it when present).
+  std::chrono::milliseconds retry_delay{500};
 };
 
 namespace detail {

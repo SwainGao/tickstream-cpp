@@ -25,6 +25,7 @@ else()
   FetchContent_Declare(
     simdjson
     URL "https://github.com/simdjson/simdjson/archive/refs/tags/${TS_SIMDJSON_TAG}.tar.gz"
+    URL_HASH SHA256=69441a278d01f834d3af21b6298ed7943afebfd04053b3830d584b2c4149f646
     SYSTEM
     EXCLUDE_FROM_ALL
   )
@@ -37,6 +38,7 @@ else()
     FetchContent_Declare(
       googletest
       URL "https://github.com/google/googletest/archive/refs/tags/${TS_GTEST_TAG}.tar.gz"
+      URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
       SYSTEM
       EXCLUDE_FROM_ALL
     )
@@ -49,6 +51,7 @@ else()
     FetchContent_Declare(
       benchmark
       URL "https://github.com/google/benchmark/archive/refs/tags/${TS_BENCHMARK_TAG}.tar.gz"
+      URL_HASH SHA256=9631341c82bac4a288bef951f8b26b41f69021794184ece969f8473977eaa340
       SYSTEM
       EXCLUDE_FROM_ALL
     )

@@ -447,7 +447,7 @@ bool parse_object(object& obj, ParsedFrame& out) {
   out.clear();
 
   std::string_view type, symbol, side_s, exch, contract, order_id, action_s, right, expiry, occ, at_s,
-      plan_s, state_s, code_s, message_s;
+      plan_s, state_s, code_s, message_s, channel_s;
   double price = 0, bid = 0, ask = 0, imbalance = 0, strike = 0;
   std::int64_t size = 0, ts = 0, tsu = 0, priority = 0, seq = 0, ord = 0, ns = 0, bid_size = 0,
                 ask_size = 0, quote_ts = 0, dropped = 0, snap_i = 0, snap_rows = 0, exchange = 0,
@@ -456,6 +456,8 @@ bool parse_object(object& obj, ParsedFrame& out) {
   std::uint64_t id = 0;
   std::uint32_t count = 0;
   bool has_bids = false, has_asks = false, has_caps = false, has_subs = false;
+  bool has_sym_array = false;
+  std::size_t syms_start = 0, syms_len = 0;
   bool has_welcome_caps = false, has_welcome_futures = false, has_welcome_options = false;
   bool w_cap_ticks = false, w_cap_book = false, w_cap_l3 = false, w_cap_delayed = false;
   double w_cap_hist = 0.0;
@@ -533,6 +535,15 @@ bool parse_object(object& obj, ParsedFrame& out) {
       return parse_string_array(fv, out.views, subs_len);
     }
     if (k == "state") return get_sv(fv, state_s);
+    if (k == "channel") return get_sv(fv, channel_s);
+    if (k == "symbols") {
+      simdjson::ondemand::json_type jt;
+      if (fv.type().get(jt) != simdjson::SUCCESS) return false;
+      if (jt != simdjson::ondemand::json_type::array) return true;
+      has_sym_array = true;
+      syms_start = out.views.size();
+      return parse_string_array(fv, out.views, syms_len);
+    }
     if (k == "code") return get_sv(fv, code_s);
     if (k == "message") return get_sv(fv, message_s);
     if (k == "id") return get_u64(fv, id);
@@ -734,6 +745,10 @@ bool parse_object(object& obj, ParsedFrame& out) {
     out.welcome.raw = out.raw;
   } else if (type == "subscribed") {
     out.kind = FrameKind::Subscribed;
+    out.subscribed.channel = channel_s;
+    if (has_sym_array && syms_len > 0) {
+      out.subscribed.symbols = std::span<const std::string_view>(out.views.data() + syms_start, syms_len);
+    }
     out.subscribed.raw = out.raw;
   } else if (type == "feed") {
     out.kind = FrameKind::Feed;

@@ -48,6 +48,24 @@ all targets PASS on the baseline host):
    the receive buffer and parser storage; no string copies, no `std::string`
    allocations per frame. Strings are compared on `string_view`.
 
+## Multi-connection experiment (two WebSocket connections)
+
+`./build/benchmarks/tickstream_multi_conn_bench` runs a loopback server that
+blasts 20,000 tick frames per connection and compares N independent
+`StreamClient`s (one I/O thread each). Baseline on the same host:
+
+| Connections | Messages | Elapsed | Aggregate | Per connection |
+|---|---|---|---|---|
+| 1 | 20,000 | 31.0 ms | 646k msg/s | 646k msg/s |
+| 2 | 40,000 | 30.8 ms | 1.30M msg/s | 650k msg/s |
+| 4 | 80,000 | 57.0 ms | 1.40M msg/s | 351k msg/s |
+
+Two connections ≈ 2× aggregate throughput (each connection keeps its own single
+thread busy); at four connections the host/server saturates and per-connection
+throughput drops. Live check: `ts_two_conn_smoke ES NQ` connects two sockets on
+the same key simultaneously (plan allows 2 connections), both receive `welcome`
+with no errors.
+
 ## Known limits / next steps
 
 - The 400-level `book` frame is ~10.1 µs (≈12 ns per price/size row); the

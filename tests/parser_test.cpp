@@ -303,7 +303,13 @@ TEST(Parser, FeedAndSubscribed) {
     std::string err;
     ASSERT_TRUE(parser.parse_message(
         const_cast<char*>(buf.data()), buf.size(), capacity_of(buf),
-        [&](const ParsedFrame& f) { EXPECT_EQ(f.kind, FrameKind::Subscribed); }, err))
+        [&](const ParsedFrame& f) {
+          EXPECT_EQ(f.kind, FrameKind::Subscribed);
+          EXPECT_EQ(f.subscribed.channel, "ticks");
+          ASSERT_EQ(f.subscribed.symbols.size(), 1u);
+          EXPECT_EQ(f.subscribed.symbols[0], "ES");
+        },
+        err))
         << err;
   }
 }

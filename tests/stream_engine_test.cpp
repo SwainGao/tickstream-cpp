@@ -21,6 +21,8 @@ struct Harness {
   std::vector<std::string> sent;
   std::vector<milliseconds> reconnect_delays;
   std::vector<milliseconds> ping_delays;
+  std::vector<milliseconds> liveness_delays;
+  int close_transport_calls = 0;
   std::vector<ConnectionEvent> connections;
   std::vector<std::string> frames;
   std::vector<StreamError> errors;
@@ -35,6 +37,8 @@ struct Harness {
     hooks.connect = [this] { ++connect_calls; };
     hooks.schedule_connect = [this](milliseconds d) { reconnect_delays.push_back(d); };
     hooks.schedule_ping = [this](milliseconds d) { ping_delays.push_back(d); };
+    hooks.schedule_liveness = [this](milliseconds d) { liveness_delays.push_back(d); };
+    hooks.close_transport = [this] { ++close_transport_calls; };
     hooks.now = [this] { return now; };
     hooks.on_connection = [this](const ConnectionEvent& ev) { connections.push_back(ev); };
     hooks.on_frame = [this](ParsedFrame& f) { record(f); };
@@ -258,7 +262,7 @@ TEST(StreamEngine, ReconnectBackoffAndResubscribe) {
   h.engine->unsubscribe(id1);
   ASSERT_EQ(h.sent.size(), 1u);
   h.sent.clear();
-  h.engine->on_closed();
+  h.engine->on_closed(0, "closed");
   ASSERT_EQ(h.connections.size(), 1u);
   EXPECT_EQ(h.connections[0].phase, ConnectionEvent::Phase::Disconnected);
   ASSERT_EQ(h.reconnect_delays.size(), 1u);
@@ -287,13 +291,13 @@ TEST(StreamEngine, BackoffGrowsCapsAndResets) {
   Harness h(cfg);
   h.engine->start();
 
-  h.engine->on_open_failed();
+  h.engine->on_open_failed("open failed");
   h.engine->on_connect_due();
-  h.engine->on_open_failed();
+  h.engine->on_open_failed("open failed");
   h.engine->on_connect_due();
-  h.engine->on_open_failed();
+  h.engine->on_open_failed("open failed");
   h.engine->on_connect_due();
-  h.engine->on_open_failed();
+  h.engine->on_open_failed("open failed");
   ASSERT_EQ(h.reconnect_delays.size(), 4u);
   EXPECT_EQ(h.reconnect_delays[0], milliseconds(1000));
   EXPECT_EQ(h.reconnect_delays[1], milliseconds(2000));
@@ -303,7 +307,7 @@ TEST(StreamEngine, BackoffGrowsCapsAndResets) {
   // Success resets the backoff.
   h.engine->on_connect_due();
   h.engine->on_opened();
-  h.engine->on_closed();
+  h.engine->on_closed(0, "closed");
   ASSERT_EQ(h.reconnect_delays.size(), 5u);
   EXPECT_EQ(h.reconnect_delays[4], milliseconds(1000));
 }
@@ -314,7 +318,7 @@ TEST(StreamEngine, AutoReconnectDisabledStops) {
   Harness h(cfg);
   h.engine->start();
   h.engine->on_opened();
-  h.engine->on_closed();
+  h.engine->on_closed(0, "closed");
   EXPECT_TRUE(h.reconnect_delays.empty());
   h.connections.clear();
   h.engine->on_connect_due();
@@ -330,12 +334,98 @@ TEST(StreamEngine, StopSilencesEngine) {
   h.connections.clear();
   h.engine->stop();
   h.engine->on_text(R"({"type":"tick","symbol":"ES","price":1,"size":1,"side":"buy","exch":"CME","ts":1,"tsu":1})");
-  h.engine->on_closed();
+  h.engine->on_closed(0, "closed");
   h.engine->on_ping_due();
   EXPECT_TRUE(h.frames.empty());
   EXPECT_TRUE(h.sent.empty());
   EXPECT_TRUE(h.connections.empty());
   EXPECT_TRUE(h.reconnect_delays.empty());
+}
+
+TEST(StreamEngine, DisconnectCarriesReason) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.connections.clear();
+  h.engine->on_closed(4029, "too_many_connections");
+  ASSERT_EQ(h.connections.size(), 1u);
+  EXPECT_EQ(h.connections[0].phase, ConnectionEvent::Phase::Disconnected);
+  EXPECT_EQ(h.connections[0].close_code, 4029);
+  EXPECT_EQ(h.connections[0].reason, "too_many_connections");
+}
+
+TEST(StreamEngine, LivenessTimeoutReconnects) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  ASSERT_FALSE(h.liveness_delays.empty());
+  EXPECT_EQ(h.liveness_delays.back(), milliseconds(45000));
+  h.liveness_delays.clear();
+  h.connections.clear();
+
+  // Activity during the window keeps the connection alive.
+  h.engine->on_text(R"({"type":"tick","symbol":"ES","price":1,"size":1,"side":"buy","exch":"CME","ts":1,"tsu":1})");
+  h.engine->on_liveness_due();
+  EXPECT_EQ(h.close_transport_calls, 0);
+  EXPECT_TRUE(h.connections.empty());
+  ASSERT_EQ(h.liveness_delays.size(), 1u);
+  EXPECT_EQ(h.liveness_delays[0], milliseconds(45000));
+
+  // No activity: treated as a disconnect and scheduled for reconnect.
+  h.engine->on_liveness_due();
+  EXPECT_EQ(h.close_transport_calls, 1);
+  ASSERT_EQ(h.connections.size(), 1u);
+  EXPECT_EQ(h.connections[0].phase, ConnectionEvent::Phase::Disconnected);
+  EXPECT_EQ(h.connections[0].reason, "liveness_timeout");
+  ASSERT_EQ(h.reconnect_delays.size(), 1u);
+  EXPECT_EQ(h.reconnect_delays[0], milliseconds(1000));
+}
+
+TEST(StreamEngine, LivenessDisabledByZero) {
+  StreamConfig cfg;
+  cfg.liveness_timeout = milliseconds(0);
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_opened();
+  EXPECT_TRUE(h.liveness_delays.empty());
+  h.engine->on_liveness_due();
+  EXPECT_EQ(h.close_transport_calls, 0);
+  EXPECT_TRUE(h.reconnect_delays.empty());
+}
+
+TEST(StreamEngine, JitterWithinBounds) {
+  StreamConfig cfg;
+  cfg.reconnect_min_backoff = milliseconds(1000);
+  cfg.reconnect_max_backoff = milliseconds(1000);
+  cfg.reconnect_jitter = 0.5;
+  Harness h(cfg);
+  h.engine->start();
+  h.engine->on_open_failed("x");
+  ASSERT_EQ(h.reconnect_delays.size(), 1u);
+  EXPECT_GE(h.reconnect_delays[0].count(), 500);
+  EXPECT_LE(h.reconnect_delays[0].count(), 1000);
+  // Deterministic across a fresh engine with the same seed.
+  Harness h2(cfg);
+  h2.engine->start();
+  h2.engine->on_open_failed("x");
+  ASSERT_EQ(h2.reconnect_delays.size(), 1u);
+  EXPECT_EQ(h.reconnect_delays[0], h2.reconnect_delays[0]);
+}
+
+TEST(StreamEngine, ChannelFrameStatsAndUnknown) {
+  Harness h;
+  h.engine->start();
+  h.engine->on_opened();
+  h.engine->on_text(R"({"type":"tick","symbol":"ES","price":1,"size":1,"side":"buy","exch":"CME","ts":1,"tsu":1})");
+  h.engine->on_text(R"({"type":"tick","symbol":"ES","price":2,"size":1,"side":"sell","exch":"CME","ts":1,"tsu":1})");
+  h.engine->on_text(R"({"type":"bbo","symbol":"ES","bid":1,"ask":2,"bid_size":1,"ask_size":1,"ts":1,"tsu":1})");
+  h.engine->on_text(R"({"type":"book","symbol":"ES","bids":[[1,1]],"asks":[[2,1]],"imbalance":0,"ts":1})");
+  h.engine->on_text(R"({"type":"mystery","x":1})");
+  const StreamStats st = h.snapshot();
+  EXPECT_EQ(st.channel_frames[static_cast<int>(Channel::Ticks)], 2u);
+  EXPECT_EQ(st.channel_frames[static_cast<int>(Channel::Book)], 2u);
+  EXPECT_EQ(st.unknown_frames, 1u);
+  EXPECT_EQ(st.frames_received, 5u);
 }
 
 TEST(StreamEngine, HandlerExceptionCounter) {

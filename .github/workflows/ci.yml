@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, san, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev libssl-dev libcurl4-openssl-dev ninja-build
+      - name: Configure and test (${{ matrix.mode }})
+        run: ./tools/verify.sh ${{ matrix.mode }}
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev libssl-dev libcurl4-openssl-dev ninja-build
+      - name: Benchmarks (report only)
+        run: ./tools/verify.sh bench
