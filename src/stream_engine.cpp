@@ -46,6 +46,16 @@ bool valid_channel(Channel c) noexcept { return !channel_wire_name(c).empty(); }
 
 int channel_index(Channel c) noexcept { return static_cast<int>(c); }
 
+std::chrono::milliseconds reconnect_cooldown(int close_code, std::string_view code) noexcept {
+  // The attempt throttle needs a full minute of silence. A dead connection
+  // can retain its slot until the server's 45-second heartbeat timeout.
+  if (code == "reconnecting_too_fast" || code == "websocket_http_429") {
+    return std::chrono::minutes(1);
+  }
+  if (close_code == 4029 || code == "too_many_connections") return std::chrono::seconds(45);
+  return std::chrono::milliseconds::zero();
+}
+
 }  // namespace
 
 StreamEngine::StreamEngine(StreamConfig config, EngineHooks hooks,
@@ -60,7 +70,11 @@ StreamEngine::StreamEngine(StreamConfig config, EngineHooks hooks,
   if (config_.reconnect_max_backoff < config_.reconnect_min_backoff) {
     config_.reconnect_max_backoff = config_.reconnect_min_backoff;
   }
-  buffer_.reserve(1 << 16);
+  // Asio converts the millisecond delay to steady_clock ticks before arming.
+  constexpr auto timer_limit = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::duration::max());
+  config_.reconnect_max_backoff = std::min(config_.reconnect_max_backoff, timer_limit);
+  config_.reconnect_min_backoff = std::min(config_.reconnect_min_backoff, timer_limit);
 }
 
 StreamEngine::~StreamEngine() = default;
@@ -186,7 +200,7 @@ void StreamEngine::send_channel_op(std::string_view op, Channel channel,
 void StreamEngine::on_opened() {
   if (stopped_) return;
   state_ = State::Connected;
-  failures_ = 0;
+  reconnect_cooldown_ = std::chrono::milliseconds::zero();
   pending_ping_id_ = 0;
   last_rx_time_ = current_time();
   const bool resumed = attempt_ > 1;
@@ -232,6 +246,11 @@ void StreamEngine::on_closed(int close_code, std::string_view reason) {
 
 void StreamEngine::handle_disconnect(int close_code, std::string_view reason) {
   if (stopped_ || state_ == State::Disconnected) return;
+  const auto cooldown = std::max(reconnect_cooldown_, reconnect_cooldown(close_code, reason));
+  // An upgrade alone does not end a rejection streak: Tickstream can send
+  // 4029 after opening. Ordinary disconnects from an open socket still
+  // start a fresh backoff.
+  if (state_ == State::Connected && cooldown.count() == 0) failures_ = 0;
   state_ = State::Disconnected;
   reason_buf_.assign(reason.data(), reason.size());
   if (hooks_.on_connection) {
@@ -248,16 +267,16 @@ void StreamEngine::handle_disconnect(int close_code, std::string_view reason) {
     stopped_ = true;
     return;
   }
-  schedule_reconnect();
+  schedule_reconnect(cooldown);
 }
 
-void StreamEngine::schedule_reconnect() {
-  auto delay = config_.reconnect_min_backoff;
+void StreamEngine::schedule_reconnect(std::chrono::milliseconds cooldown) {
+  auto delay = std::max(config_.reconnect_min_backoff, cooldown);
+  const auto max_delay = std::max(config_.reconnect_max_backoff, cooldown);
   const std::uint32_t shift = std::min<std::uint32_t>(failures_, 30);
-  for (std::uint32_t i = 0; i < shift && delay < config_.reconnect_max_backoff; ++i) {
-    delay *= 2;
+  for (std::uint32_t i = 0; i < shift && delay < max_delay; ++i) {
+    delay += std::min(delay, max_delay - delay);
   }
-  if (delay > config_.reconnect_max_backoff) delay = config_.reconnect_max_backoff;
   if (config_.reconnect_jitter > 0.0 && delay.count() > 0) {
     // xorshift64* PRNG: jitter only, not security sensitive.
     rng_state_ ^= rng_state_ >> 12;
@@ -274,11 +293,11 @@ void StreamEngine::schedule_reconnect() {
   }
   ++failures_;
   ++attempt_;
-  if (hooks_.schedule_connect) hooks_.schedule_connect(delay);
+  if (hooks_.schedule_connect) hooks_.schedule_connect(std::max(delay, cooldown));
 }
 
 void StreamEngine::on_activity() {
-  if (stopped_) return;
+  if (stopped_ || config_.liveness_timeout.count() <= 0) return;
   last_rx_time_ = current_time();
 }
 
@@ -330,6 +349,7 @@ void StreamEngine::on_ping_due() {
 
 void StreamEngine::on_text(std::string_view message) {
   if (stopped_) return;
+  // Allocate scratch only for unpadded input. WebSocket reads use Beast storage.
   const std::size_t needed = message.size() + simdjson::SIMDJSON_PADDING;
   if (buffer_.size() < needed) buffer_.resize(needed);
   if (!message.empty()) std::memcpy(buffer_.data(), message.data(), message.size());
@@ -339,7 +359,7 @@ void StreamEngine::on_text(std::string_view message) {
 
 void StreamEngine::on_text_padded(char* data, std::size_t len, std::size_t capacity,
                                   std::int64_t recv_ts_ns) {
-  if (stopped_) return;
+  if (state_ != State::Connected) return;
   if (config_.liveness_timeout.count() > 0) {
     last_rx_time_ = (recv_ts_ns > 0 && !hooks_.now)
                         ? std::chrono::steady_clock::time_point(std::chrono::nanoseconds(recv_ts_ns))
@@ -369,7 +389,6 @@ void StreamEngine::on_text_padded(char* data, std::size_t len, std::size_t capac
 }
 
 bool StreamEngine::dispatch_frame(ParsedFrame& frame) {
-  if (stopped_) return false;
   AtomicStreamStats::inc(stats_ptr_->frames_received);
   switch (frame.kind) {
     case FrameKind::Tick:
@@ -415,7 +434,8 @@ bool StreamEngine::dispatch_frame(ParsedFrame& frame) {
           hooks_.send("{\"op\":\"pong\"}");
         }
       }
-      return !stopped_;
+      // Sending the pong can synchronously disconnect a full write queue.
+      return state_ == State::Connected;
     case FrameKind::Pong:
       if (pending_ping_id_ != 0 && frame.pong.id == pending_ping_id_) {
         const auto rtt =
@@ -432,6 +452,10 @@ bool StreamEngine::dispatch_frame(ParsedFrame& frame) {
         AtomicStreamStats::inc(stats_ptr_->lag_warnings);
       }
       break;
+    case FrameKind::Error:
+      // Some servers send the stable code before a close with no reason.
+      reconnect_cooldown_ = std::max(reconnect_cooldown_, reconnect_cooldown(0, frame.error.code));
+      break;
     case FrameKind::Unknown:
       AtomicStreamStats::inc(stats_ptr_->unknown_frames);
       break;
@@ -439,7 +463,7 @@ bool StreamEngine::dispatch_frame(ParsedFrame& frame) {
       break;
   }
   if (hooks_.on_frame) hooks_.on_frame(frame);
-  return !stopped_;
+  return state_ == State::Connected;
 }
 
 void StreamEngine::note_handler_exception() {

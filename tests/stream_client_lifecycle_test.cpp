@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -221,6 +222,42 @@ TEST(StreamClientLifecycle, HandlerExceptionIsCaughtAndStreamContinues) {
   EXPECT_EQ(client.stats().handler_exceptions, 1u);
 }
 
+TEST(StreamClientLifecycle, StopFromErrorHandlerStopsRestOfBatch) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, "[" + kTick1 + "," + kTick1 + ",false]");
+        read_until_closed(ws);
+      },
+      1);
+  using namespace std::chrono_literals;
+  std::promise<void> stop_requested;
+  auto stopped = stop_requested.get_future();
+  int ticks = 0;
+  tickstream::StreamClient* client_ptr = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick&) {
+    ++ticks;
+    throw std::runtime_error("tick handler failed");
+  };
+  handlers.on_error = [&](const tickstream::StreamError& err) {
+    if (err.code == "handler_exception") {
+      client_ptr->stop();
+      stop_requested.set_value();
+    }
+  };
+
+  auto cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client_ptr = &client;
+  client.start();
+  ASSERT_EQ(stopped.wait_for(5s), std::future_status::ready);
+  client.stop();
+  EXPECT_EQ(ticks, 1);
+  EXPECT_EQ(client.stats().handler_exceptions, 1u);
+  EXPECT_EQ(client.stats().parse_errors, 0u);
+}
+
 TEST(StreamClientLifecycle, StopFromCallbackDoesNotDeadlock) {
   ScriptedServer server(
       [](websocket::stream<tcp::socket>& ws, int) {
@@ -294,6 +331,74 @@ TEST(StreamClientLifecycle, RestartAfterStop) {
   }
   client.stop();
   EXPECT_GE(server.connections(), 2);
+}
+
+TEST(StreamClientLifecycle, JoiningAfterCallbackStopDoesNotStopNextSession) {
+  ScriptedServer server(
+      [](websocket::stream<tcp::socket>& ws, int) {
+        send_text(ws, kTick1);
+        read_until_closed(ws);
+      },
+      2);
+
+  using namespace std::chrono_literals;
+  std::promise<void> first_thread_exit;
+  auto first_exited = first_thread_exit.get_future();
+  std::promise<void> second_tick;
+  auto second_received = second_tick.get_future();
+  int ticks = 0;
+  tickstream::StreamClient* client_ptr = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick&) {
+    if (++ticks == 1) {
+      client_ptr->stop();
+      first_thread_exit.set_value_at_thread_exit();
+    } else {
+      second_tick.set_value();
+    }
+  };
+
+  auto cfg = local_config(server.port());
+  cfg.auto_reconnect = false;
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client_ptr = &client;
+  client.start();
+  ASSERT_EQ(first_exited.wait_for(5s), std::future_status::ready);
+
+  client.stop();  // Join an I/O thread that has already finished.
+  client.start();
+  EXPECT_EQ(second_received.wait_for(5s), std::future_status::ready);
+  client.stop();
+}
+
+TEST(StreamClientLifecycle, ReentrantStartDoesNotBlockConcurrentStop) {
+  using namespace std::chrono_literals;
+  std::promise<void> entered_callback;
+  auto entered = entered_callback.get_future();
+  std::atomic<bool> start_returned{false};
+  tickstream::StreamClient* client_ptr = nullptr;
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& event) {
+    if (event.phase != tickstream::ConnectionEvent::Phase::Connecting) return;
+    entered_callback.set_value();
+    // Keep the I/O thread here until the owner has requested stop. An invalid
+    // subscription proves stop reached the point just before joining us.
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (client_ptr->subscribe(tickstream::Channel::Ticks, "ES").valid()) {
+      if (std::chrono::steady_clock::now() >= deadline) return;
+      std::this_thread::sleep_for(1ms);
+    }
+    client_ptr->start();
+    start_returned = true;
+  };
+  auto cfg = local_config(0);
+  cfg.auto_reconnect = false;
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client_ptr = &client;
+  client.start();
+  ASSERT_EQ(entered.wait_for(5s), std::future_status::ready);
+  client.stop();
+  EXPECT_TRUE(start_returned.load());
 }
 
 TEST(StreamClientLifecycle, FragmentedMessageReassembled) {
@@ -402,7 +507,8 @@ TEST(StreamClientLifecycle, ConcurrentSubscribeUnsubscribe) {
 TEST(StreamClientLifecycle, ServerCloseCodeAndReasonPropagated) {
   ScriptedServer server(
       [](websocket::stream<tcp::socket>& ws, int) {
-        send_text(ws, kWelcome);
+        send_text(ws, "[" + kTick1 +
+                          R"(,{"type":"warning","warning":{"code":"ticks_lagged","dropped":12}}])");
         beast::error_code ec;
         ws.close(websocket::close_reason(static_cast<websocket::close_code>(4029),
                                          "too_many_connections"),
@@ -412,19 +518,30 @@ TEST(StreamClientLifecycle, ServerCloseCodeAndReasonPropagated) {
 
   std::mutex mu;
   std::condition_variable cv;
-  bool disconnected = false;
+  std::vector<std::string> events;
   int close_code = 0;
   std::string reason;
 
   tickstream::StreamConfig cfg = local_config(server.port());
-  cfg.auto_reconnect = false;
+  cfg.reconnect_min_backoff = std::chrono::milliseconds(1);
   tickstream::StreamHandlers handlers;
+  handlers.on_tick = [&](const tickstream::Tick& tick) {
+    std::lock_guard<std::mutex> lock(mu);
+    events.push_back("tick:" + std::string(tick.symbol));
+  };
+  handlers.on_warning = [&](const tickstream::Warning& warning) {
+    std::lock_guard<std::mutex> lock(mu);
+    events.push_back(std::string(warning.code) + ":" + std::to_string(warning.dropped));
+  };
   handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    std::lock_guard<std::mutex> lock(mu);
     if (ev.phase == tickstream::ConnectionEvent::Phase::Disconnected) {
-      std::lock_guard<std::mutex> lock(mu);
-      disconnected = true;
+      events.push_back("disconnected");
       close_code = ev.close_code;
       reason.assign(ev.reason);
+      cv.notify_all();
+    } else if (ev.phase == tickstream::ConnectionEvent::Phase::Connecting && ev.attempt > 1) {
+      events.push_back("retried");
       cv.notify_all();
     }
   };
@@ -432,11 +549,57 @@ TEST(StreamClientLifecycle, ServerCloseCodeAndReasonPropagated) {
   client.start();
   {
     std::unique_lock<std::mutex> lock(mu);
-    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return disconnected; }));
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return close_code != 0; }));
+    EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(100), [&] {
+      return events.back() == "retried";
+    }));
   }
   client.stop();
+  EXPECT_EQ(events, (std::vector<std::string>{"tick:ES", "ticks_lagged:12", "disconnected"}));
+  EXPECT_EQ(client.stats().lag_warnings, 1u);
   EXPECT_EQ(close_code, 4029);
   EXPECT_EQ(reason, "too_many_connections");
+}
+
+TEST(StreamClientLifecycle, ThrottledUpgradeDoesNotImmediatelyRetry) {
+  using namespace std::chrono_literals;
+  namespace http = beast::http;
+  asio::io_context ioc;
+  tcp::acceptor acceptor(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  auto cfg = local_config(acceptor.local_endpoint().port());
+  cfg.reconnect_min_backoff = 1ms;
+  std::jthread server([&] {
+    beast::error_code ec;
+    tcp::socket sock(ioc);
+    acceptor.accept(sock, ec);
+    if (ec) return;
+    beast::flat_buffer buf;
+    http::request<http::string_body> req;
+    http::read(sock, buf, req, ec);
+    if (ec) return;
+    http::response<http::string_body> response{http::status::too_many_requests, req.version()};
+    response.body() = R"({"error":{"code":"reconnecting_too_fast","message":"wait a minute"}})";
+    response.prepare_payload();
+    http::write(sock, response, ec);
+  });
+  std::promise<std::string> disconnected;
+  auto reason = disconnected.get_future();
+  std::promise<void> retried;
+  auto retry = retried.get_future();
+  tickstream::StreamHandlers handlers;
+  handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+    if (ev.attempt > 1 && ev.phase == tickstream::ConnectionEvent::Phase::Connecting) {
+      retried.set_value();
+    } else if (ev.attempt == 1 && ev.phase == tickstream::ConnectionEvent::Phase::Disconnected) {
+      disconnected.set_value(std::string(ev.reason));
+    }
+  };
+  tickstream::StreamClient client(cfg, std::move(handlers));
+  client.start();
+  ASSERT_EQ(reason.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(reason.get(), "reconnecting_too_fast");
+  EXPECT_EQ(retry.wait_for(100ms), std::future_status::timeout);
+  client.stop();
 }
 
 TEST(StreamClientLifecycle, BinaryFrameIgnoredAndUpdatesLiveness) {

@@ -1,9 +1,11 @@
 #include <benchmark/benchmark.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 
 #include "frame_parser.hpp"
+#include "frames.hpp"
 #include "tickstream/spsc_ring.hpp"
 
 namespace {
@@ -11,38 +13,25 @@ namespace {
 using tickstream::detail::FrameParser;
 using tickstream::detail::ParsedFrame;
 
-const std::string kTick =
-    R"({"type":"tick","symbol":"ES","price":5283.25,"size":3,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})";
-const std::string kBbo =
-    R"({"type":"bbo","symbol":"ES","bid":5283.00,"ask":5283.25,"bid_size":12,"ask_size":8,"ts":1749556800,"tsu":1749556800412000})";
-const std::string kL3 =
-    R"({"type":"l3","symbol":"NQ","contract":"NQZ6","order_id":"7412998336104","action":"new","side":"bid","price":23481.25,"size":3,"priority":110934567812,"seq":0,"ord":1789775234000188,"snap":false,"snap_i":0,"snap_rows":0,"inferred":false,"ts":1753900800,"ns":412903771})";
-
-std::string make_book(int levels) {
-  std::string json = R"({"type":"book","symbol":"ES","bids":[)";
-  for (int i = 0; i < levels; ++i) {
-    if (i) json += ',';
-    json += '[' + std::to_string(5300.0 - i * 0.25) + ',' + std::to_string(10 + i) + ']';
-  }
-  json += R"(],"asks":[)";
-  for (int i = 0; i < levels; ++i) {
-    if (i) json += ',';
-    json += '[' + std::to_string(5300.25 + i * 0.25) + ',' + std::to_string(20 + i) + ']';
-  }
-  json += R"(],"imbalance":0.05,"ts":1749556800})";
-  return json;
-}
+using namespace bench_frames;
 
 void bench_frame(benchmark::State& state, const std::string& json) {
   simdjson::padded_string buf(json);
   FrameParser parser;
   std::string err;
   std::uint64_t sink = 0;
+  std::size_t capacity = 0;
+  if (!parser.parse_message(buf.data(), buf.size(), buf.size() + simdjson::SIMDJSON_PADDING,
+                            [&](const ParsedFrame& f) { capacity = f.levels.capacity(); }, err)) {
+    state.SkipWithError(err.c_str());
+    return;
+  }
+  if (capacity) state.counters["level_bytes"] = capacity * sizeof(tickstream::Level);
   for (auto _ : state) {
     bool ok = parser.parse_message(buf.data(), buf.size(), buf.size() + simdjson::SIMDJSON_PADDING,
                                    [&](const ParsedFrame& f) { sink += static_cast<std::uint64_t>(f.kind) + 1; },
                                    err);
-    benchmark::DoNotOptimize(ok);
+    if (!ok) { state.SkipWithError(err.c_str()); break; }
     benchmark::DoNotOptimize(sink);
   }
 }
@@ -53,6 +42,14 @@ void BM_L3(benchmark::State& state) { bench_frame(state, kL3); }
 void BM_Book400(benchmark::State& state) {
   static const std::string book = make_book(400);
   bench_frame(state, book);
+}
+void BM_Book400Short(benchmark::State& state) {
+  static const std::string book = make_book(400, true);
+  bench_frame(state, book);
+}
+void BM_Batch(benchmark::State& state) {
+  static const std::string batch = '[' + kTick + ',' + kBbo + ',' + kL3 + ']';
+  bench_frame(state, batch);
 }
 void BM_SpscRing(benchmark::State& state) {
   struct Slot {
@@ -70,12 +67,30 @@ void BM_SpscRing(benchmark::State& state) {
   }
 }
 
+void BM_SpscBatch(benchmark::State& state) {
+  // A non-divisor of capacity exercises both contiguous and wrapped copies.
+  tickstream::SpscRing<std::uint64_t> ring(1024);
+  std::array<std::uint64_t, 63> src{}, dst{};
+  for (auto _ : state) {
+    ++src.front();
+    if (ring.try_push_batch(src) != src.size() || ring.try_pop_batch(dst) != dst.size()) {
+      state.SkipWithError("short batch");
+      break;
+    }
+    benchmark::DoNotOptimize(dst);
+  }
+}
+
 }  // namespace
 
 BENCHMARK(BM_Tick)->Iterations(1000000);
 BENCHMARK(BM_Bbo)->Iterations(1000000);
 BENCHMARK(BM_L3)->Iterations(1000000);
 BENCHMARK(BM_Book400)->Iterations(200000);
+BENCHMARK(BM_Book400Short)->Iterations(100000);
+BENCHMARK(BM_Batch)->Iterations(200000);
 BENCHMARK(BM_SpscRing)->Iterations(1000000);
+
+BENCHMARK(BM_SpscBatch)->Iterations(1000000);
 
 BENCHMARK_MAIN();

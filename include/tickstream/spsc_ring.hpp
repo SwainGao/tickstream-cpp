@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -34,10 +35,12 @@ class SpscRing {
 
   static constexpr std::size_t kSlotAlign = std::max<std::size_t>(alignof(T), 64);
   static constexpr std::size_t kCacheLine = 128;  // avoids adjacent-line spatial prefetcher sharing
+  static constexpr auto kMaxCapacity =
+      std::size_t{1} << std::min(std::numeric_limits<std::size_t>::digits - 1, 62);
 
  public:
   explicit SpscRing(std::size_t capacity) {
-    if (capacity > (std::size_t{1} << 62)) throw std::bad_alloc();
+    if (capacity > kMaxCapacity) throw std::bad_alloc();
     std::size_t cap = 2;
     while (cap < capacity) cap <<= 1;
     if (cap > std::numeric_limits<std::size_t>::max() / sizeof(T)) throw std::bad_alloc();
@@ -62,7 +65,7 @@ class SpscRing {
       cached_head_ = head_.load(std::memory_order_acquire);
       if (tail - cached_head_ >= capacity_) return false;
     }
-    std::memcpy(slot_ptr(tail & mask_), &value, sizeof(T));
+    std::memcpy(slot_ptr(tail & mask_), std::addressof(value), sizeof(T));
     tail_.store(tail + 1, std::memory_order_release);
     return true;
   }
@@ -77,10 +80,12 @@ class SpscRing {
       avail = capacity_ - (tail - cached_head_);
     }
     const std::size_t n = std::min<std::size_t>(items.size(), static_cast<std::size_t>(avail));
-    for (std::size_t i = 0; i < n; ++i) {
-      std::memcpy(slot_ptr((tail + i) & mask_), &items[i], sizeof(T));
-    }
-    if (n > 0) tail_.store(tail + n, std::memory_order_release);
+    if (n == 0) return 0;
+    const std::size_t index = tail & mask_;
+    const std::size_t first = std::min(n, capacity_ - index);
+    std::memcpy(slot_ptr(index), items.data(), first * sizeof(T));
+    if (first < n) std::memcpy(slots_, items.data() + first, (n - first) * sizeof(T));
+    tail_.store(tail + n, std::memory_order_release);
     return n;
   }
 
@@ -91,7 +96,7 @@ class SpscRing {
       cached_tail_ = tail_.load(std::memory_order_acquire);
       if (head == cached_tail_) return false;
     }
-    std::memcpy(&out, slot_ptr(head & mask_), sizeof(T));
+    std::memcpy(std::addressof(out), slot_ptr(head & mask_), sizeof(T));
     head_.store(head + 1, std::memory_order_release);
     return true;
   }
@@ -106,10 +111,12 @@ class SpscRing {
       avail = cached_tail_ - head;
     }
     const std::size_t n = std::min<std::size_t>(out.size(), static_cast<std::size_t>(avail));
-    for (std::size_t i = 0; i < n; ++i) {
-      std::memcpy(&out[i], slot_ptr((head + i) & mask_), sizeof(T));
-    }
-    if (n > 0) head_.store(head + n, std::memory_order_release);
+    if (n == 0) return 0;
+    const std::size_t index = head & mask_;
+    const std::size_t first = std::min(n, capacity_ - index);
+    std::memcpy(out.data(), slot_ptr(index), first * sizeof(T));
+    if (first < n) std::memcpy(out.data() + first, slots_, (n - first) * sizeof(T));
+    head_.store(head + n, std::memory_order_release);
     return n;
   }
 
@@ -118,14 +125,15 @@ class SpscRing {
   bool empty() const noexcept {
     const std::uint64_t h = head_.load(std::memory_order_acquire);
     const std::uint64_t t = tail_.load(std::memory_order_acquire);
-    return t <= h;
+    return t == h;
   }
 
   /// Approximate number of buffered elements (for observability, not ordering).
   std::size_t size_approx() const noexcept {
     const std::uint64_t h = head_.load(std::memory_order_acquire);
     const std::uint64_t t = tail_.load(std::memory_order_acquire);
-    return t >= h ? static_cast<std::size_t>(t - h) : 0;
+    // A monitor's head snapshot can be stale by the time it reads tail.
+    return static_cast<std::size_t>(std::min<std::uint64_t>(t - h, capacity_));
   }
 
  private:

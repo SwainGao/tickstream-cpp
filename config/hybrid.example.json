@@ -1,0 +1,4 @@
+{
+  "environment": "TICKSTREAM_API_KEY",
+  "keyring_profile": "example-si-l1"
+}

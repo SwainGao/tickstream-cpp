@@ -1,0 +1,5 @@
+{"symbol":"SI","start":1797606000,"end":1797606005,"count":3,"truncated":false,"history_clamped":false,"snapshot_until":null,"order":"asc","ticks":[
+  {"type":"tick","ts":1797606000000000,"price":32.105,"size":2,"side":"buy","seq":9007199254740993,"id":"000001"},
+  {"type":"tick","ts":1797606000000000,"price":32.115,"size":3,"side":"sell","seq":9007199254740994,"id":"000002"},
+  {"type":"tick","ts":1797606004999999,"price":32.125,"size":9007199254740993,"side":"buy","seq":9007199254740995,"id":"000003"}
+]}

@@ -1,0 +1,16 @@
+{
+  "python_revision": "1cd74c2ee7a4b9cd11a9c503d49ba029ee27f0ee",
+  "python_version": "1.1.0",
+  "cpp_base": "e7b5cd12c6b91382bb6c9269aa7356390fef1c61",
+  "cpp_version": "0.1.0",
+  "exchange": "COMEX", "root": "SI",
+  "offline_contract": "SIH7",
+  "series": "continuous_front_month",
+  "utc_start": "2026-12-18T15:00:00Z",
+  "utc_end": "2026-12-18T15:00:05Z",
+  "start": 1797606000, "end": 1797606005,
+  "boundary_policy": "[start,end); any end match is unresolved, never discard it",
+  "archive_limit": 100, "recent_limit": null,
+  "campaign": "l1-si-20261220",
+  "request_ceiling": 10, "retries": 0, "automatic_pages": 0
+}

@@ -133,7 +133,7 @@ class StreamEngine {
 
   void send_channel_op(std::string_view op, Channel channel,
                        const std::vector<std::string>& symbols);
-  void schedule_reconnect();
+  void schedule_reconnect(std::chrono::milliseconds cooldown);
   void handle_disconnect(int close_code, std::string_view reason);
   bool dispatch_frame(ParsedFrame& frame);
   std::chrono::steady_clock::time_point current_time() const;
@@ -154,6 +154,7 @@ class StreamEngine {
   std::int64_t current_recv_ts_ns_ = 0;
   std::uint32_t attempt_ = 0;
   std::uint32_t failures_ = 0;
+  std::chrono::milliseconds reconnect_cooldown_{0};
   std::uint64_t rng_state_ = 0x9e3779b97f4a7c15ULL;
   std::string reason_buf_;
   State state_ = State::Disconnected;

@@ -124,13 +124,32 @@ struct QueryBuilder {
 
 template <typename Int>
 std::optional<Int> parse_strict_unsigned(std::string_view sv) noexcept {
-  if (sv.empty()) return std::nullopt;
+  if (sv.empty() || sv.front() < '0' || sv.front() > '9') return std::nullopt;
   Int val = 0;
   const char* begin = sv.data();
   const char* end = begin + sv.size();
   auto res = std::from_chars(begin, end, val);
   if (res.ec != std::errc() || res.ptr != end) return std::nullopt;
   return val;
+}
+
+std::chrono::milliseconds retry_backoff(std::chrono::milliseconds base, std::uint32_t attempt) {
+  using Milliseconds = std::chrono::milliseconds;
+  const auto multiplier = 1 << std::min(attempt, 10u);
+  if (base.count() <= 0) return Milliseconds::zero();
+  if (base.count() > Milliseconds::max().count() / multiplier) return Milliseconds::max();
+  return base * multiplier;
+}
+
+std::chrono::milliseconds retry_after_delay(std::chrono::seconds delay,
+                                            std::chrono::seconds cap) {
+  using Milliseconds = std::chrono::milliseconds;
+  const auto capped = std::min(delay, cap);
+  if (capped.count() <= 0) return Milliseconds::zero();
+  if (capped > std::chrono::duration_cast<std::chrono::seconds>(Milliseconds::max())) {
+    return Milliseconds::max();
+  }
+  return std::chrono::duration_cast<Milliseconds>(capped);
 }
 
 Error config_error(std::string msg) {
@@ -151,12 +170,6 @@ bool lookup(const element& obj, std::string_view key, element& out) {
   return true;
 }
 
-element field_or(const element& obj, std::string_view key) {
-  element sub;
-  if (lookup(obj, key, sub)) return sub;
-  return element{};
-}
-
 std::optional<std::string> dom_string(const element& e) {
   if (!e.is_string()) return std::nullopt;
   std::string_view sv;
@@ -165,36 +178,17 @@ std::optional<std::string> dom_string(const element& e) {
 }
 
 std::optional<double> dom_double(const element& e) {
-  if (e.is_double()) {
-    double d = 0;
-    if (e.get_double().get(d) == simdjson::SUCCESS) return d;
-  }
-  if (e.is_int64()) {
-    std::int64_t i = 0;
-    if (e.get_int64().get(i) == simdjson::SUCCESS) return static_cast<double>(i);
-  }
-  if (e.is_uint64()) {
-    std::uint64_t u = 0;
-    if (e.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<double>(u);
-  }
+  double d;
+  if (e.get_double().get(d) == simdjson::SUCCESS) return d;
   return std::nullopt;
 }
 
 std::optional<std::int64_t> dom_int(const element& e) {
-  if (e.is_int64()) {
-    std::int64_t i = 0;
-    if (e.get_int64().get(i) == simdjson::SUCCESS) return i;
-  }
-  if (e.is_uint64()) {
-    std::uint64_t u = 0;
-    if (e.get_uint64().get(u) == simdjson::SUCCESS &&
-        u <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-      return static_cast<std::int64_t>(u);
-    }
-  }
-  if (e.is_double()) {
-    double d = 0;
-    if (e.get_double().get(d) == simdjson::SUCCESS && std::isfinite(d) &&
+  std::int64_t i;
+  if (e.get_int64().get(i) == simdjson::SUCCESS) return i;
+  if (e.type() == simdjson::dom::element_type::DOUBLE) {
+    double d;
+    if (e.get_double().get(d) == simdjson::SUCCESS && std::trunc(d) == d &&
         d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
       return static_cast<std::int64_t>(d);
     }
@@ -224,6 +218,12 @@ std::optional<std::int64_t> get_int_field(const element& obj, std::string_view k
   if (!lookup(obj, key, sub)) return std::nullopt;
   return dom_int(sub);
 }
+std::optional<std::int32_t> get_int32_field(const element& obj, std::string_view key) {
+  if (auto v = get_int_field(obj, key); v && std::in_range<std::int32_t>(*v)) {
+    return static_cast<std::int32_t>(*v);
+  }
+  return std::nullopt;
+}
 std::optional<bool> get_bool_field(const element& obj, std::string_view key) {
   element sub;
   if (!lookup(obj, key, sub)) return std::nullopt;
@@ -231,7 +231,17 @@ std::optional<bool> get_bool_field(const element& obj, std::string_view key) {
 }
 
 std::optional<std::uint64_t> get_nonneg_u64_field(const element& obj, std::string_view key) {
-  if (auto v = get_int_field(obj, key); v && *v >= 0) return static_cast<std::uint64_t>(*v);
+  element sub;
+  if (!lookup(obj, key, sub)) return std::nullopt;
+  std::uint64_t u;
+  if (sub.get_uint64().get(u) == simdjson::SUCCESS) return u;
+  if (sub.type() == simdjson::dom::element_type::DOUBLE) {
+    double d;
+    if (sub.get_double().get(d) == simdjson::SUCCESS && std::trunc(d) == d &&
+        d >= 0.0 && d < 18446744073709551616.0) {
+      return static_cast<std::uint64_t>(d);
+    }
+  }
   return std::nullopt;
 }
 
@@ -239,6 +249,20 @@ template <typename Fn>
 void for_each_array(const element& e, Fn&& fn) {
   if (!e.is_array()) return;
   for (element el : e.get_array()) fn(el);
+}
+
+template <typename T, typename Fn>
+void parse_rows(const element& e, std::vector<T>& rows, Fn&& parse) {
+  simdjson::dom::array arr;
+  if (e.get_array().get(arr) != simdjson::SUCCESS) return;
+  rows.reserve(arr.size());
+  for (element row : arr) parse(row, rows.emplace_back());
+}
+
+template <typename T, typename Fn>
+void parse_array_field(const element& obj, std::string_view key, std::vector<T>& rows, Fn&& parse) {
+  element array;
+  if (lookup(obj, key, array)) parse_rows(array, rows, std::forward<Fn>(parse));
 }
 
 BookSide parse_book_side(std::string_view s) noexcept {
@@ -264,8 +288,71 @@ void parse_quote(const element& root, Quote& out) {
   if (auto v = get_int_field(root, "ts")) out.ts = *v;
   if (auto v = get_int_field(root, "price_ts")) out.price_ts = *v;
   if (auto v = get_int_field(root, "quote_ts")) out.quote_ts = *v;
-  if (auto v = get_bool_field(root, "delayed")) out.delayed = *v;
-  if (auto v = get_int_field(root, "delay_secs")) out.delay_secs = *v;
+  if (auto v = get_bool_field(root, "delayed")) {
+    out.delayed = *v;
+    out.has_delayed = true;
+  }
+  if (auto v = get_int_field(root, "delay_secs")) {
+    out.delay_secs = *v;
+    out.has_delay_secs = true;
+  }
+}
+
+bool matches_symbol(std::string_view actual, std::string_view requested) {
+  return !actual.empty() && std::equal(actual.begin(), actual.end(), requested.begin(), requested.end(),
+      [](unsigned char a, unsigned char b) { return ascii_to_upper(a) == ascii_to_upper(b); });
+}
+
+std::string_view parse_strict_quote(const element& root, std::string_view requested, Quote& out) {
+  enum : unsigned {
+    symbol_field = 1u << 0, price = 1u << 1, bid = 1u << 2, ask = 1u << 3,
+    ts = 1u << 4, price_ts = 1u << 5, quote_ts = 1u << 6,
+    delayed = 1u << 7, delay_secs = 1u << 8,
+  };
+  constexpr unsigned required = symbol_field | price | bid | ask | ts | price_ts | quote_ts;
+  unsigned seen = 0;
+  std::string_view symbol;
+
+  // Visit every key so a later duplicate cannot hide behind a valid first value.
+  for (const auto& [key, value] : root.get_object()) {
+    const auto read = [&](unsigned bit, auto& dest) {
+      if ((seen & bit) || value.get(dest) != simdjson::SUCCESS) return false;
+      seen |= bit;
+      return true;
+    };
+    if (key == "symbol") {
+      if (!read(symbol_field, symbol) || !matches_symbol(symbol, requested)) return key;
+    } else if (key == "price") {
+      if (!read(price, out.price)) return key;
+    } else if (key == "bid") {
+      if (!read(bid, out.bid)) return key;
+    } else if (key == "ask") {
+      if (!read(ask, out.ask)) return key;
+    } else if (key == "ts") {
+      if (!read(ts, out.ts)) return key;
+    } else if (key == "price_ts") {
+      if (!read(price_ts, out.price_ts)) return key;
+    } else if (key == "quote_ts") {
+      if (!read(quote_ts, out.quote_ts)) return key;
+    } else if (key == "delayed") {
+      if (!read(delayed, out.delayed)) return key;
+    } else if (key == "delay_secs") {
+      if (!read(delay_secs, out.delay_secs)) return key;
+    }
+  }
+  if ((seen & required) != required) {
+    if (!(seen & symbol_field)) return "symbol";
+    if (!(seen & price)) return "price";
+    if (!(seen & bid)) return "bid";
+    if (!(seen & ask)) return "ask";
+    if (!(seen & ts)) return "ts";
+    if (!(seen & price_ts)) return "price_ts";
+    return "quote_ts";
+  }
+  out.symbol = symbol;
+  out.has_delayed = (seen & delayed) != 0;
+  out.has_delay_secs = (seen & delay_secs) != 0;
+  return {};
 }
 
 void parse_recent_tick(const element& row, RecentTick& out) {
@@ -275,12 +362,172 @@ void parse_recent_tick(const element& row, RecentTick& out) {
   if (auto v = get_string_field(row, "side")) out.side = *v;
 }
 
-void parse_recent_ticks(const element& arr, std::vector<RecentTick>& out) {
-  for_each_array(arr, [&](const element& row) {
-    RecentTick t;
-    parse_recent_tick(row, t);
-    out.push_back(std::move(t));
-  });
+const char* parse_strict_tick(const element& row, RecentTick& out) {
+  simdjson::dom::object obj;
+  if (row.get_object().get(obj) != simdjson::SUCCESS) return "expected object";
+
+  // Walk the row once, independent of key order. Copy the side only after validation.
+  enum : unsigned { ts = 1u, price = 2u, size = 4u, side = 8u };
+  unsigned seen = 0;
+  std::string_view side_text;
+  for (const auto& [key, value] : obj) {
+    if (key == "ts") {
+      if ((seen & ts) || value.get(out.ts_us) != simdjson::SUCCESS) return "invalid ts";
+      seen |= ts;
+    } else if (key == "price") {
+      if ((seen & price) || value.get(out.price) != simdjson::SUCCESS) return "invalid price";
+      seen |= price;
+    } else if (key == "size") {
+      if ((seen & size) || value.get(out.size) != simdjson::SUCCESS) return "invalid size";
+      seen |= size;
+    } else if (key == "side") {
+      if ((seen & side) || value.get(side_text) != simdjson::SUCCESS || side_text.empty()) {
+        return "invalid side";
+      }
+      seen |= side;
+    }
+  }
+  if (seen != (ts | price | size | side)) {
+    if (!(seen & ts)) return "missing ts";
+    if (!(seen & price)) return "missing price";
+    if (!(seen & size)) return "missing size";
+    return "missing side";
+  }
+  out.side = side_text;
+  return nullptr;
+}
+
+template <typename Page>
+void parse_permissive_tick_rows(const element& root, Page& out) {
+  if (auto v = get_nonneg_u64_field(root, "count")) out.count = *v;
+  if (auto v = get_bool_field(root, "truncated")) out.truncated = *v;
+  parse_array_field(root, "ticks", out.rows, parse_recent_tick);
+}
+
+struct TickWindow {
+  std::int64_t start;
+  std::int64_t end;
+  bool operator==(const TickWindow&) const = default;
+};
+
+std::optional<TickWindow> parse_strict_tick_window(const element& value) {
+  simdjson::dom::object obj;
+  if (value.get(obj) != simdjson::SUCCESS) return std::nullopt;
+  std::optional<std::int64_t> start, end;
+  for (const auto& [key, bound] : obj) {
+    auto* slot = key == "start" ? &start : key == "end" ? &end : nullptr;
+    if (!slot) continue;
+    std::int64_t time;
+    if (*slot || bound.get(time) != simdjson::SUCCESS) return std::nullopt;
+    *slot = time;
+  }
+  if (!start || !end || *start > *end) return std::nullopt;
+  return TickWindow{*start, *end};
+}
+
+struct StrictTickMetadata {
+  std::string_view symbol;
+  std::string_view order;
+  std::optional<TickWindow> window;
+  std::optional<std::int64_t> snapshot_until;
+};
+
+template <typename Page>
+std::optional<Error> parse_strict_tick_page(const element& root, const HttpResponse& response,
+                                           std::string_view requested, Page& out,
+                                           StrictTickMetadata& metadata) {
+  // The transport normalizes header names. Reject ambiguity before a later
+  // header value could hide evidence that the requested range was clamped.
+  bool saw_history_clamp = false, saw_end_clamp = false;
+  for (const auto& [name, value] : response.headers) {
+    if (name == "x-history-clamped") {
+      if (saw_history_clamp ||
+          (value != "true" && value != "false" && value != "1" && value != "0")) {
+        return parse_failure("invalid or duplicate x-history-clamped header");
+      }
+      saw_history_clamp = true;
+    } else if (name == "x-end-clamped") {
+      if (saw_end_clamp || value.empty()) {
+        return parse_failure("invalid or duplicate x-end-clamped header");
+      }
+      saw_end_clamp = true;
+    }
+  }
+
+  enum : unsigned {
+    count = 1u << 0, truncated = 1u << 1, ticks_field = 1u << 2,
+    symbol = 1u << 3, order = 1u << 4, history_clamped = 1u << 5,
+    window = 1u << 6, start = 1u << 7, end = 1u << 8, snapshot_until = 1u << 9,
+  };
+  unsigned seen = 0;
+  simdjson::dom::array ticks;
+  TickWindow flat{};
+  bool clamped = false;
+  for (const auto& [key, value] : root.get_object()) {
+    const auto mark = [&](unsigned bit) {
+      if (seen & bit) return false;
+      seen |= bit;
+      return true;
+    };
+    const auto read = [&](unsigned bit, auto& dest) {
+      return mark(bit) && value.get(dest) == simdjson::SUCCESS;
+    };
+    bool valid = true;
+    if (key == "count") {
+      valid = read(count, out.count);
+    } else if (key == "truncated") {
+      valid = read(truncated, out.truncated);
+    } else if (key == "ticks") {
+      valid = read(ticks_field, ticks);
+    } else if (key == "symbol") {
+      valid = read(symbol, metadata.symbol) && matches_symbol(metadata.symbol, requested);
+    } else if (key == "order") {
+      valid = read(order, metadata.order) && (metadata.order == "asc" || metadata.order == "desc");
+    } else if (key == "history_clamped") {
+      valid = read(history_clamped, clamped);
+    } else if (key == "window") {
+      valid = mark(window) && (metadata.window = parse_strict_tick_window(value)).has_value();
+    } else if (key == "start") {
+      valid = read(start, flat.start);
+    } else if (key == "end") {
+      valid = read(end, flat.end);
+    } else if (key == "snapshot_until") {
+      valid = mark(snapshot_until);
+      if (valid && !value.is_null()) {
+        std::int64_t time;
+        valid = value.get(time) == simdjson::SUCCESS;
+        if (valid) metadata.snapshot_until = time;
+      }
+    }
+    if (!valid) {
+      return parse_failure(std::string("invalid or duplicate tick page field: ").append(key));
+    }
+  }
+  if (!(seen & count)) return parse_failure("missing tick count");
+  if (out.count != 0) {
+    if (!(seen & truncated)) return parse_failure("missing truncated field");
+    if (!(seen & ticks_field)) return parse_failure("missing ticks array");
+  }
+  if (seen & (start | end)) {
+    if ((seen & (start | end)) != (start | end) || flat.start > flat.end) {
+      return parse_failure("invalid tick window bounds");
+    }
+    if (metadata.window && *metadata.window != flat) {
+      return parse_failure("conflicting tick window bounds");
+    }
+    metadata.window = flat;
+  }
+  out.meta.history_clamped = out.meta.history_clamped || clamped;
+  if (!(seen & ticks_field)) return std::nullopt;
+  const auto size = ticks.size();
+  if (out.count != size) return parse_failure("tick count does not match ticks array length");
+  out.rows.reserve(size);
+  for (const auto row : ticks) {
+    if (const auto why = parse_strict_tick(row, out.rows.emplace_back())) {
+      return parse_failure("ticks[" + std::to_string(out.rows.size() - 1) + "]: " + why);
+    }
+  }
+  return std::nullopt;
 }
 
 std::string element_raw(const element& e) { return simdjson::to_string(e); }
@@ -297,8 +544,8 @@ void parse_l3_row(const element& row, L3Row& out) {
   if (auto v = get_int_field(row, "seq")) out.seq = *v;
   if (auto v = get_int_field(row, "ord")) out.ord = *v;
   if (auto v = get_bool_field(row, "snap")) out.snap = *v;
-  if (auto v = get_int_field(row, "snap_i")) out.snap_i = static_cast<std::int32_t>(*v);
-  if (auto v = get_int_field(row, "snap_rows")) out.snap_rows = static_cast<std::int32_t>(*v);
+  if (auto v = get_int32_field(row, "snap_i")) out.snap_i = *v;
+  if (auto v = get_int32_field(row, "snap_rows")) out.snap_rows = *v;
   if (auto v = get_bool_field(row, "inferred")) out.inferred = *v;
   if (auto v = get_int_field(row, "ts")) out.ts = *v;
   if (auto v = get_int_field(row, "ns")) out.ns = *v;
@@ -459,14 +706,16 @@ class RestClientImpl {
     // Only retry idempotent GET requests; never auto-retry POST (e.g. order execution).
     const bool can_retry = (req.method == "GET");
 
+    std::chrono::milliseconds retry_delay{0};
     for (std::uint32_t attempt = 0;; ++attempt) {
+      // The previous response has been destroyed before waiting.
+      if (attempt != 0) std::this_thread::sleep_for(retry_delay);
       auto result = transport_->perform(req);
       if (!result.ok()) {
         const auto cat = result.error().category;
         if (can_retry && attempt < config_.max_retries &&
             (cat == ErrorCategory::Transport || cat == ErrorCategory::Timeout)) {
-          const auto mult = 1ULL << std::min<std::uint32_t>(attempt, 10);
-          std::this_thread::sleep_for(config_.retry_delay * mult);
+          retry_delay = retry_backoff(config_.retry_delay, attempt);
           continue;
         }
         return result.error();
@@ -490,17 +739,10 @@ class RestClientImpl {
         }
       }
       if (can_retry && resp.status >= 500 && attempt < config_.max_retries) {
-        const auto mult = 1ULL << std::min<std::uint32_t>(attempt, 10);
-        auto delay =
-            std::chrono::duration_cast<std::chrono::milliseconds>(config_.retry_delay * mult);
-        if (meta.retry_after_seconds && *meta.retry_after_seconds > 0) {
-          const auto cap_ms =
-              std::chrono::duration_cast<std::chrono::milliseconds>(config_.max_retry_after);
-          const auto ra_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::seconds(*meta.retry_after_seconds));
-          delay = std::min(ra_ms, cap_ms);
-        }
-        std::this_thread::sleep_for(delay);
+        retry_delay = meta.retry_after_seconds
+                          ? retry_after_delay(std::chrono::seconds(*meta.retry_after_seconds),
+                                              config_.max_retry_after)
+                          : retry_backoff(config_.retry_delay, attempt);
         continue;
       }
       if (resp.status < 200 || resp.status >= 300) {
@@ -514,8 +756,7 @@ class RestClientImpl {
         err.message.assign(body_view);
         try {
           parser p;
-          simdjson::padded_string padded(resp.body);
-          auto parsed = p.parse(padded);
+          auto parsed = p.parse(resp.body);
           if (!parsed.error()) {
             element root = parsed.value();
             element err_obj;
@@ -568,13 +809,56 @@ using detail::QueryBuilder;
 using simdjson::dom::element;
 using simdjson::dom::parser;
 
-bool parse_body(const std::string& body, parser& p, simdjson::padded_string& padded,
-                element& root) {
-  padded = simdjson::padded_string(body);
-  auto parsed = p.parse(padded);
-  if (parsed.error()) return false;
-  root = parsed.value();
-  return true;
+bool parse_body(const std::string& body, parser& p, element& root) {
+  // simdjson uses the existing allocation when it has room for SIMD padding.
+  return p.parse(body).get(root) == simdjson::SUCCESS;
+}
+
+Result<OptionChainResult> parse_option_chain(
+    std::string& body, OptionChainResult out,
+    std::optional<std::string_view> live_underlying = std::nullopt) {
+  parser p;
+  element root;
+  if (!parse_body(body, p, root)) return detail::parse_failure("invalid option chain JSON");
+  try {
+    simdjson::dom::array rows;
+    bool has_rows = false;
+    if (live_underlying && root.is_array()) {
+      has_rows = root.get_array().get(rows) == simdjson::SUCCESS;
+    } else if (root.is_object()) {
+      if (auto v = detail::get_string_field(root, "symbol")) out.symbol = std::move(*v);
+      if (auto v = detail::get_nonneg_u64_field(root, "count");
+          v && std::in_range<std::uint32_t>(*v)) {
+        out.count = static_cast<std::uint32_t>(*v);
+      }
+      element options;
+      has_rows = lookup(root, "options", options) &&
+                 options.get_array().get(rows) == simdjson::SUCCESS;
+      if (!has_rows && live_underlying) {
+        return detail::parse_failure("expected an options array in live chain response");
+      }
+    } else {
+      return detail::parse_failure(live_underlying ? "expected a live option chain array or object"
+                                                   : "expected JSON object");
+    }
+    if (has_rows) {
+      out.rows.reserve(rows.size());
+      for (element row : rows) {
+        if (live_underlying && !row.is_object()) {
+          return detail::parse_failure("expected object rows in live option chain");
+        }
+        detail::parse_chain_row(row, out.rows.emplace_back());
+      }
+    }
+    if (out.count == 0 && std::in_range<std::uint32_t>(out.rows.size())) {
+      out.count = static_cast<std::uint32_t>(out.rows.size());
+    }
+    if (out.symbol.empty() && live_underlying) out.symbol = *live_underlying;
+  } catch (const simdjson::simdjson_error& e) {
+    return detail::parse_failure(e.what());
+  }
+  out.raw = std::move(body);
+  return out;
 }
 
 }  // namespace
@@ -617,28 +901,23 @@ Result<Symbols> RestClient::get_symbols() const {
   auto resp = impl_->get("/symbols", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
-    auto parse_list = [&](const element& arr, std::vector<SymbolInfo>& dst) {
-      detail::for_each_array(arr, [&](const element& row) {
-        SymbolInfo info;
-        if (auto v = detail::get_string_field(row, "symbol")) info.symbol = *v;
-        if (auto v = detail::get_string_field(row, "name")) info.name = *v;
-        if (auto v = detail::get_string_field(row, "exchange")) info.exchange = *v;
-        if (auto v = detail::get_string_field(row, "contract")) info.contract = *v;
-        if (auto v = detail::get_string_field(row, "contractSince")) info.contract_since = *v;
-        if (auto v = detail::get_bool_field(row, "subscribed")) info.subscribed = *v;
-        if (auto v = detail::get_bool_field(row, "streaming")) info.streaming = *v;
-        dst.push_back(std::move(info));
-      });
+    auto parse_symbol = [](const element& row, SymbolInfo& info) {
+      if (auto v = detail::get_string_field(row, "symbol")) info.symbol = std::move(*v);
+      if (auto v = detail::get_string_field(row, "name")) info.name = std::move(*v);
+      if (auto v = detail::get_string_field(row, "exchange")) info.exchange = std::move(*v);
+      if (auto v = detail::get_string_field(row, "contract")) info.contract = std::move(*v);
+      if (auto v = detail::get_string_field(row, "contractSince")) info.contract_since = std::move(*v);
+      if (auto v = detail::get_bool_field(row, "subscribed")) info.subscribed = *v;
+      if (auto v = detail::get_bool_field(row, "streaming")) info.streaming = *v;
     };
     if (auto v = detail::get_string_field(root, "note")) out.note = *v;
-    parse_list(detail::field_or(root, "futures"), out.futures);
-    parse_list(detail::field_or(root, "options"), out.options);
+    detail::parse_array_field(root, "futures", out.futures, parse_symbol);
+    detail::parse_array_field(root, "options", out.options, parse_symbol);
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
   }
@@ -652,9 +931,8 @@ Result<Metrics> RestClient::get_metrics() const {
   auto resp = impl_->get("/public/metrics", q, false, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
@@ -685,13 +963,18 @@ Result<Quote> RestClient::get_quote(std::string_view symbol) const {
   auto resp = impl_->get("/quote", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
-    detail::parse_quote(root, out);
+    if (impl_->config().strict_l1_parsing) {
+      if (const auto field = detail::parse_strict_quote(root, symbol, out); !field.empty()) {
+        return detail::parse_failure(std::string("invalid or missing quote field: ").append(field));
+      }
+    } else {
+      detail::parse_quote(root, out);
+    }
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
   }
@@ -710,27 +993,40 @@ Result<TickPage> RestClient::get_ticks(const TickQuery& query) const {
   auto resp = impl_->get("/ticks", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
-    if (auto v = detail::get_nonneg_u64_field(root, "count")) out.count = *v;
-    if (auto v = detail::get_bool_field(root, "truncated")) out.truncated = *v;
-    if (auto v = detail::get_string_field(root, "order")) out.order = *v;
     if (auto v = detail::get_string_field(root, "note")) out.note = *v;
-    element win;
-    if (lookup(root, "window", win) && win.is_object()) {
-      out.has_window = true;
-      if (auto v = detail::get_int_field(win, "start")) out.window_start = *v;
-      if (auto v = detail::get_int_field(win, "end")) out.window_end = *v;
-    } else if (auto vs = detail::get_int_field(root, "start")) {
-      out.has_window = true;
-      out.window_start = *vs;
-      if (auto ve = detail::get_int_field(root, "end")) out.window_end = *ve;
+    if (impl_->config().strict_l1_parsing) {
+      detail::StrictTickMetadata metadata;
+      if (auto err = detail::parse_strict_tick_page(root, resp.value(), query.symbol, out, metadata)) {
+        return std::move(*err);
+      }
+      out.order = metadata.order;
+      if (metadata.window) {
+        out.has_window = true;
+        out.window_start = metadata.window->start;
+        out.window_end = metadata.window->end;
+      }
+    } else {
+      if (auto v = detail::get_string_field(root, "order")) out.order = *v;
+      if (auto v = detail::get_bool_field(root, "history_clamped")) {
+        out.meta.history_clamped = out.meta.history_clamped || *v;
+      }
+      element win;
+      if (lookup(root, "window", win) && win.is_object()) {
+        out.has_window = true;
+        if (auto v = detail::get_int_field(win, "start")) out.window_start = *v;
+        if (auto v = detail::get_int_field(win, "end")) out.window_end = *v;
+      } else if (auto vs = detail::get_int_field(root, "start")) {
+        out.has_window = true;
+        out.window_start = *vs;
+        if (auto ve = detail::get_int_field(root, "end")) out.window_end = *ve;
+      }
+      detail::parse_permissive_tick_rows(root, out);
     }
-    detail::parse_recent_ticks(detail::field_or(root, "ticks"), out.rows);
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
   }
@@ -748,9 +1044,8 @@ Result<L3Page> RestClient::get_l3(const L3Query& query) const {
   auto resp = impl_->get("/l3", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
@@ -760,11 +1055,7 @@ Result<L3Page> RestClient::get_l3(const L3Query& query) const {
     for (const char* key : keys) {
       element arr;
       if (lookup(root, key, arr) && arr.is_array()) {
-        detail::for_each_array(arr, [&](const element& row) {
-          L3Row r;
-          detail::parse_l3_row(row, r);
-          out.rows.push_back(std::move(r));
-        });
+        detail::parse_rows(arr, out.rows, detail::parse_l3_row);
         break;
       }
     }
@@ -785,25 +1076,36 @@ Result<TickHistory> RestClient::get_history_ticks(const HistoryQuery& query) con
   auto resp = impl_->get("/history/ticks", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
-    if (auto v = detail::get_string_field(root, "symbol")) out.symbol = *v;
-    if (auto v = detail::get_int_field(root, "start")) out.start = *v;
-    if (auto v = detail::get_int_field(root, "end")) out.end = *v;
-    if (auto v = detail::get_nonneg_u64_field(root, "count")) out.count = *v;
-    if (auto v = detail::get_bool_field(root, "truncated")) out.truncated = *v;
-    if (auto v = detail::get_bool_field(root, "history_clamped")) out.history_clamped = *v;
-    out.history_clamped = out.history_clamped || out.meta.history_clamped;
-    out.meta.history_clamped = out.history_clamped;
-    element sub;
-    if (lookup(root, "snapshot_until", sub) && !sub.is_null()) {
-      if (auto v = detail::dom_int(sub)) out.snapshot_until = *v;
+    if (impl_->config().strict_l1_parsing) {
+      detail::StrictTickMetadata metadata;
+      if (auto err = detail::parse_strict_tick_page(root, resp.value(), query.symbol, out, metadata)) {
+        return std::move(*err);
+      }
+      out.symbol = metadata.symbol;
+      if (metadata.window) {
+        out.start = metadata.window->start;
+        out.end = metadata.window->end;
+      }
+      out.history_clamped = out.meta.history_clamped;
+      out.snapshot_until = metadata.snapshot_until;
+    } else {
+      if (auto v = detail::get_string_field(root, "symbol")) out.symbol = *v;
+      if (auto v = detail::get_int_field(root, "start")) out.start = *v;
+      if (auto v = detail::get_int_field(root, "end")) out.end = *v;
+      if (auto v = detail::get_bool_field(root, "history_clamped")) out.history_clamped = *v;
+      out.history_clamped = out.history_clamped || out.meta.history_clamped;
+      out.meta.history_clamped = out.history_clamped;
+      element sub;
+      if (lookup(root, "snapshot_until", sub) && !sub.is_null()) {
+        if (auto v = detail::dom_int(sub)) out.snapshot_until = *v;
+      }
+      detail::parse_permissive_tick_rows(root, out);
     }
-    detail::parse_recent_ticks(detail::field_or(root, "ticks"), out.rows);
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
   }
@@ -822,9 +1124,8 @@ Result<BookHistory> RestClient::get_history_book(const BookHistoryQuery& query) 
   auto resp = impl_->get("/history/book", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
@@ -834,15 +1135,13 @@ Result<BookHistory> RestClient::get_history_book(const BookHistoryQuery& query) 
     if (auto v = detail::get_bool_field(root, "history_clamped")) out.history_clamped = *v;
     out.history_clamped = out.history_clamped || out.meta.history_clamped;
     out.meta.history_clamped = out.history_clamped;
-    detail::for_each_array(detail::field_or(root, "book"), [&](const element& row) {
-      BookHistoryRow r;
+    detail::parse_array_field(root, "book", out.rows, [](const element& row, BookHistoryRow& r) {
       if (auto v = detail::get_int_field(row, "ts")) r.ts_us = *v;
       if (auto v = detail::get_string_field(row, "side")) r.side = detail::parse_book_side(*v);
-      if (auto v = detail::get_int_field(row, "level")) r.level = static_cast<std::int32_t>(*v);
+      if (auto v = detail::get_int32_field(row, "level")) r.level = *v;
       if (auto v = detail::get_double_field(row, "price")) r.price = *v;
       if (auto v = detail::get_int_field(row, "size")) r.size = *v;
-      if (auto v = detail::get_int_field(row, "flag")) r.flag = static_cast<std::int32_t>(*v);
-      out.rows.push_back(r);
+      if (auto v = detail::get_int32_field(row, "flag")) r.flag = *v;
     });
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
@@ -857,31 +1156,16 @@ Result<OptionChainResult> RestClient::get_option_chain(std::string_view underlyi
   q.add("symbol", underlying);
   auto resp = impl_->get("/options/chain", q, true, out.meta);
   if (!resp.ok()) return resp.error();
-  parser p;
-  simdjson::padded_string padded;
-  element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
-    return detail::parse_failure("expected JSON object");
-  }
-  try {
-    if (auto v = detail::get_string_field(root, "symbol")) out.symbol = *v;
-    if (auto v = detail::get_nonneg_u64_field(root, "count")) {
-      out.count = static_cast<std::uint32_t>(*v);
-    }
-    element arr;
-    if (lookup(root, "options", arr) && arr.is_array()) {
-      detail::for_each_array(arr, [&](const element& row) {
-        OptionChainDataRow r;
-        detail::parse_chain_row(row, r);
-        out.rows.push_back(std::move(r));
-      });
-    }
-    if (out.count == 0 && !out.rows.empty()) out.count = static_cast<std::uint32_t>(out.rows.size());
-  } catch (const simdjson::simdjson_error& e) {
-    return detail::parse_failure(e.what());
-  }
-  out.raw = std::move(resp.value().body);
-  return out;
+  return parse_option_chain(resp->body, std::move(out));
+}
+
+Result<OptionChainResult> RestClient::get_live_option_chain(std::string_view underlying) const {
+  OptionChainResult out;
+  QueryBuilder q;
+  q.add("underlying", underlying);
+  auto resp = impl_->get("/options", q, true, out.meta);
+  if (!resp.ok()) return resp.error();
+  return parse_option_chain(resp->body, std::move(out), underlying);
 }
 
 Result<OptionRows> RestClient::get_option_rows(OptionRequest type, const OptionQuery& query) const {
@@ -904,14 +1188,12 @@ Result<OptionRows> RestClient::get_option_rows(OptionRequest type, const OptionQ
   auto resp = impl_->get(path, q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) || !root.is_object()) {
+  if (!parse_body(resp.value().body, p, root) || !root.is_object()) {
     return detail::parse_failure("expected JSON object");
   }
   try {
-    detail::for_each_array(detail::field_or(root, "response"), [&](const element& item) {
-      ContractRows cr;
+    detail::parse_array_field(root, "response", out.contracts, [](const element& item, ContractRows& cr) {
       element contract;
       if (lookup(item, "contract", contract) && contract.is_object()) {
         if (auto v = detail::get_string_field(contract, "symbol")) cr.key.symbol = *v;
@@ -919,12 +1201,7 @@ Result<OptionRows> RestClient::get_option_rows(OptionRequest type, const OptionQ
         if (auto v = detail::get_double_field(contract, "strike")) cr.key.strike = *v;
         if (auto v = detail::get_string_field(contract, "right")) cr.key.right = *v;
       }
-      detail::for_each_array(detail::field_or(item, "data"), [&](const element& row) {
-        Row r;
-        detail::parse_row(row, r);
-        cr.data.push_back(std::move(r));
-      });
-      out.contracts.push_back(std::move(cr));
+      detail::parse_array_field(item, "data", cr.data, detail::parse_row);
     });
   } catch (const simdjson::simdjson_error& e) {
     return detail::parse_failure(e.what());
@@ -940,9 +1217,8 @@ Result<Expirations> RestClient::get_option_expirations(std::string_view symbol) 
   auto resp = impl_->get("/options/expirations", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) ||
+  if (!parse_body(resp.value().body, p, root) ||
       (!root.is_object() && !root.is_array())) {
     return detail::parse_failure("expected JSON object or array");
   }
@@ -990,9 +1266,8 @@ Result<Strikes> RestClient::get_option_strikes(std::string_view symbol,
   auto resp = impl_->get("/options/strikes", q, true, out.meta);
   if (!resp.ok()) return resp.error();
   parser p;
-  simdjson::padded_string padded;
   element root;
-  if (!parse_body(resp.value().body, p, padded, root) ||
+  if (!parse_body(resp.value().body, p, root) ||
       (!root.is_object() && !root.is_array())) {
     return detail::parse_failure("expected JSON object or array");
   }

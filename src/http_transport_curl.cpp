@@ -1,6 +1,8 @@
 #include "tickstream/detail/http_transport.hpp"
 
+#include <array>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -15,9 +17,9 @@ namespace {
 
 // Intentionally no static curl_global_cleanup(): avoids teardown races with
 // worker threads or host applications that also use libcurl.
-void ensure_curl_global() {
-  static std::once_flag once;
-  std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+CURLcode curl_global_status() {
+  static const CURLcode status = curl_global_init(CURL_GLOBAL_DEFAULT);
+  return status;
 }
 
 struct WriteState {
@@ -70,18 +72,15 @@ std::size_t header_cb(char* buffer, std::size_t size, std::size_t nitems, void* 
 
 class CurlTransport final : public HttpTransport {
  public:
-  explicit CurlTransport(CurlTransportOptions opts) : opts_(std::move(opts)) {
-    ensure_curl_global();
+  explicit CurlTransport(CurlTransportOptions opts)
+      : opts_(std::move(opts)), init_status_(curl_global_status()) {
     if (opts_.timeout.count() <= 0) opts_.timeout = std::chrono::milliseconds(30000);
     if (opts_.max_response_bytes == 0) opts_.max_response_bytes = 64u * 1024u * 1024u;
   }
 
   ~CurlTransport() override {
     std::lock_guard<std::mutex> lock(pool_mu_);
-    for (CURL* h : pool_) {
-      if (h) curl_easy_cleanup(h);
-    }
-    pool_.clear();
+    for (std::size_t i = 0; i < pool_size_; ++i) curl_easy_cleanup(pool_[i]);
   }
 
   Result<HttpResponse> perform(const HttpRequest& request) override {
@@ -93,6 +92,16 @@ class CurlTransport final : public HttpTransport {
       }
     };
 
+    if (init_status_ != CURLE_OK) {
+      return Error{ErrorCategory::Transport, 0, "network_error", curl_easy_strerror(init_status_), "",
+                   std::nullopt, {}};
+    }
+
+    char errbuf[CURL_ERROR_SIZE] = {};
+    HttpResponse response;
+    WriteState write_state{&response.body, opts_.max_response_bytes};
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(nullptr, curl_slist_free_all);
+
     CURL* curl = acquire_handle();
     if (!curl) {
       return Error{ErrorCategory::Transport, 0, "network_error", "curl_easy_init failed", "",
@@ -100,26 +109,20 @@ class CurlTransport final : public HttpTransport {
     }
     PooledHandle guard{this, curl};
 
-    curl_easy_reset(curl);
-    char errbuf[CURL_ERROR_SIZE] = {};
-    HttpResponse response;
-    WriteState write_state{&response.body, opts_.max_response_bytes};
-
-    curl_slist* list = nullptr;
     for (const auto& h : request.headers) {
       const std::string line = h.first + ": " + h.second;
-      curl_slist* next = curl_slist_append(list, line.c_str());
+      curl_slist* next = curl_slist_append(list.get(), line.c_str());
       if (!next) {
-        if (list) curl_slist_free_all(list);
         return Error{ErrorCategory::Transport, 0, "network_error", "curl_slist_append failed", "",
                      std::nullopt, {}};
       }
-      list = next;
+      // Appending to a nonempty list keeps the same head.
+      if (!list) list.reset(next);
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-    if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+    if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list.get());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &write_state);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
@@ -159,18 +162,14 @@ class CurlTransport final : public HttpTransport {
     }
 
     const CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (list) curl_slist_free_all(list);
-
-    const std::string detail = errbuf[0] ? std::string(errbuf) : std::string(curl_easy_strerror(rc));
-    if (rc == CURLE_OPERATION_TIMEDOUT) {
-      return Error{ErrorCategory::Timeout, 0, "timeout", detail, "", std::nullopt, {}};
-    }
     if (rc != CURLE_OK) {
-      return Error{ErrorCategory::Transport, 0, "network_error", detail, "", std::nullopt, {}};
+      auto msg = std::string(errbuf[0] ? errbuf : curl_easy_strerror(rc));
+      if (rc == CURLE_OPERATION_TIMEDOUT) {
+        return Error{ErrorCategory::Timeout, 0, "timeout", std::move(msg), "", std::nullopt, {}};
+      }
+      return Error{ErrorCategory::Transport, 0, "network_error", std::move(msg), "", std::nullopt, {}};
     }
-    response.status = status;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
     return response;
   }
 
@@ -180,30 +179,29 @@ class CurlTransport final : public HttpTransport {
   CURL* acquire_handle() {
     {
       std::lock_guard<std::mutex> lock(pool_mu_);
-      if (!pool_.empty()) {
-        CURL* h = pool_.back();
-        pool_.pop_back();
-        return h;
-      }
+      if (pool_size_ != 0) return pool_[--pool_size_];
     }
     return curl_easy_init();
   }
 
-  void release_handle(CURL* h) {
-    bool keep = false;
+  void release_handle(CURL* h) noexcept {
+    // Drop request pointers before their storage dies; keep the connection cache.
+    curl_easy_reset(h);
     {
       std::lock_guard<std::mutex> lock(pool_mu_);
-      if (pool_.size() < kMaxPooledHandles) {
-        pool_.push_back(h);
-        keep = true;
+      if (pool_size_ < pool_.size()) {
+        pool_[pool_size_++] = h;
+        return;
       }
     }
-    if (!keep) curl_easy_cleanup(h);
+    curl_easy_cleanup(h);
   }
 
   CurlTransportOptions opts_;
+  const CURLcode init_status_;
   std::mutex pool_mu_;
-  std::vector<CURL*> pool_;
+  std::array<CURL*, kMaxPooledHandles> pool_{};
+  std::size_t pool_size_ = 0;
 };
 
 }  // namespace

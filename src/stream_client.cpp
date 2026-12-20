@@ -92,6 +92,22 @@ int ssl_client_ex_index() {
   return idx;
 }
 
+std::string upgrade_failure(const websocket::response_type& response, beast::error_code ec) {
+  if (ec == websocket::error::upgrade_declined) {
+    if (!response.body().empty()) {
+      simdjson::dom::parser parser;
+      simdjson::dom::element root;
+      std::string_view code;
+      if (!parser.parse(response.body()).get(root) && !root["error"]["code"].get(code) &&
+          (code == "reconnecting_too_fast" || code == "too_many_connections")) {
+        return std::string(code);
+      }
+    }
+    if (response.result() == beast::http::status::too_many_requests) return "websocket_http_429";
+  }
+  return ec.message();
+}
+
 }  // namespace
 
 class StreamClientImpl {
@@ -130,6 +146,9 @@ class StreamClientImpl {
   }
 
   void start() {
+    // A callback is already on this client's I/O thread. In particular, do
+    // not acquire the lock that an external stop() may hold while joining us.
+    if (current_io_client() == this) return;
     if (!ca_error_.empty()) {
       report_config_error(ca_error_);
       return;
@@ -164,7 +183,7 @@ class StreamClientImpl {
       if (stopped_ || sid != current_session_ || !engine_) return;
       engine_->start();
     });
-    thread_ = std::thread([this, sid] {
+    thread_ = std::thread([this] {
       struct IoScopeGuard {
         StreamClientImpl* prev;
         explicit IoScopeGuard(StreamClientImpl* self) : prev(current_io_client()) {
@@ -174,15 +193,25 @@ class StreamClientImpl {
       } guard(this);
 
       apply_thread_tuning(cfg_);
-      try {
-        io_.run();
-      } catch (const std::exception& e) {
-        on_handler_exception(e.what());
-      } catch (...) {
-        on_handler_exception("unknown io_context exception");
+      // If an I/O handler throws, close the connection and run again to drain
+      // cancelled operations before a new session can use this context.
+      for (;;) {
+        try {
+          io_.run();
+          break;
+        } catch (const std::exception& e) {
+          if (!stopped_) {
+            begin_shutdown();
+            on_handler_exception(e.what());
+          }
+        } catch (...) {
+          if (!stopped_) {
+            begin_shutdown();
+            on_handler_exception("unknown io_context exception");
+          }
+        }
       }
-      std::uint64_t expected = sid;
-      active_session_.compare_exchange_strong(expected, 0, std::memory_order_release);
+      engine_.reset();
     });
   }
 
@@ -221,14 +250,19 @@ class StreamClientImpl {
     if (current_io_client() == this) {
       // Called from inside a handler on the I/O thread: request shutdown
       // without touching lifecycle_mu_ or joining ourselves.
-      active_session_.store(0, std::memory_order_release);
       begin_shutdown();
       return;
     }
     std::lock_guard<std::mutex> lock(lifecycle_mu_);
     if (!thread_.joinable()) return;
-    active_session_.store(0, std::memory_order_release);
-    asio::post(io_, [this] { begin_shutdown(); });
+    const std::uint64_t sid = active_session_.exchange(0, std::memory_order_acq_rel);
+    if (sid != 0) {
+      // A racing callback may finish shutdown before this post reaches the
+      // I/O thread. Never let a queued stop affect a later start().
+      asio::post(io_, [this, sid] {
+        if (sid == current_session_) begin_shutdown();
+      });
+    }
     thread_.join();
   }
 
@@ -242,6 +276,7 @@ class StreamClientImpl {
     std::unique_ptr<TlsWs> tls;
     beast::flat_buffer read_buf;
     std::deque<std::string> write_queue;
+    websocket::close_reason peer_close;
     bool write_in_progress = false;
 
     Connection(std::uint64_t conn_id, asio::io_context& io) : id(conn_id), resolver(io) {
@@ -295,7 +330,6 @@ class StreamClientImpl {
       });
     };
     hooks.close_transport = [this] { close_transport(); };
-    hooks.now = [] { return std::chrono::steady_clock::now(); };
     hooks.on_connection = [this](const ConnectionEvent& ev) {
       invoke([&] { call_handler(handlers_.on_connection, ev); });
     };
@@ -377,6 +411,8 @@ class StreamClientImpl {
   }
 
   void begin_shutdown() {
+    if (stopped_) return;
+    active_session_.store(0, std::memory_order_release);
     stopped_ = true;
     need_restart_ = true;
     if (engine_) engine_->stop();
@@ -491,8 +527,9 @@ class StreamClientImpl {
     ws.read_size_hint(16384);
     // Capture weak_ptr to avoid Connection -> ws -> callback -> Connection leak cycle.
     std::weak_ptr<Connection> weak_conn = conn;
-    ws.control_callback([this, weak_conn](websocket::frame_type, beast::string_view) {
+    ws.control_callback([this, weak_conn, &ws](websocket::frame_type kind, beast::string_view) {
       if (auto c = weak_conn.lock(); c && !stopped_ && c == active_conn_ && engine_) {
+        if (kind == websocket::frame_type::close) c->peer_close = ws.reason();
         engine_->on_activity();
       }
     });
@@ -502,10 +539,11 @@ class StreamClientImpl {
     }
     const std::string target = engine_->build_target();
     ws.binary(false);
-    ws.async_handshake(host, target, [this, conn, &ws](beast::error_code ec) {
+    auto response = std::make_shared<websocket::response_type>();
+    ws.async_handshake(*response, host, target, [this, conn, &ws, response](beast::error_code ec) {
       if (stopped_ || conn != active_conn_) return;
       if (ec) {
-        handle_connect_failed(conn, ec.message());
+        handle_connect_failed(conn, upgrade_failure(*response, ec));
         return;
       }
       handle_opened(conn, ws);
@@ -525,18 +563,7 @@ class StreamClientImpl {
                   [this, conn, &ws](beast::error_code ec, std::size_t n) {
                     if (stopped_ || conn != active_conn_) return;
                     if (ec) {
-                      int close_code = 0;
-                      std::string reason = ec.message();
-                      if (ec == websocket::error::closed) {
-                        const auto& cr = ws.reason();
-                        if (cr.code != websocket::close_code::none) {
-                          close_code = static_cast<int>(cr.code);
-                        }
-                        if (!cr.reason.empty()) {
-                          reason.assign(cr.reason.data(), cr.reason.size());
-                        }
-                      }
-                      handle_closed(conn, close_code, reason);
+                      handle_socket_error(conn, ec);
                       return;
                     }
                     if (!ws.got_text()) {
@@ -569,6 +596,16 @@ class StreamClientImpl {
     if (conn != active_conn_) return;
     close_transport();
     if (engine_) engine_->on_closed(close_code, reason);
+  }
+
+  void handle_socket_error(const std::shared_ptr<Connection>& conn, beast::error_code ec) {
+    // Either completion can win when a peer close and a write overlap. Keep
+    // the received close code/reason even if Beast reports a write error.
+    const auto& close = conn->peer_close;
+    const int code = close.code == websocket::close_code::none ? 0 : static_cast<int>(close.code);
+    handle_closed(conn, code, close.reason.empty()
+                                  ? ec.message()
+                                  : std::string(close.reason.data(), close.reason.size()));
   }
 
   template <class Ws>
@@ -625,7 +662,7 @@ class StreamClientImpl {
                      if (stopped_ || conn != active_conn_) return;
                      conn->write_in_progress = false;
                      if (ec) {
-                       handle_closed(conn, 0, ec.message());
+                       handle_socket_error(conn, ec);
                        return;
                      }
                      conn->write_queue.pop_front();

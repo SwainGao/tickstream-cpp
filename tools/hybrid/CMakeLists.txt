@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+project(hybrid_consumer LANGUAGES CXX)
+find_package(tickstream 0.1 CONFIG REQUIRED)
+add_executable(ts_hybrid_smoke ../../examples/hybrid_smoke.cpp)
+target_link_libraries(ts_hybrid_smoke PRIVATE tickstream::tickstream)

@@ -3,10 +3,12 @@
 // frames per connection and compares 1, 2 and 4 connections (each connection is
 // its own StreamClient with its own I/O thread).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,71 +33,64 @@ namespace {
 class BlastServer {
  public:
   BlastServer(int conns, int msgs_per_conn)
-      : conns_(conns),
-        msgs_(msgs_per_conn),
-        acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
+      : acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
     port_ = acceptor_.local_endpoint().port();
     // Pre-build the frames once so the server is not the bottleneck.
-    frames_.reserve(static_cast<std::size_t>(msgs_));
-    for (int i = 0; i < msgs_; ++i) {
+    frames_.reserve(static_cast<std::size_t>(msgs_per_conn));
+    for (int i = 0; i < msgs_per_conn; ++i) {
       char buf[224];
       std::snprintf(buf, sizeof(buf),
                     R"({"type":"tick","symbol":"ES","price":%.2f,"size":1,"side":"buy","exch":"CME","ts":1749556800,"tsu":1749556800412000})",
                     5000.0 + (i % 1000) * 0.25);
       frames_.emplace_back(buf);
     }
-    accept_thread_ = std::thread([this] { accept_loop(); });
+    accept_next(conns);
+    accept_thread_ = std::thread([this] { ioc_.run(); });
   }
 
   ~BlastServer() {
-    stop_ = true;
-    beast::error_code ec;
-    acceptor_.close(ec);
-    if (accept_thread_.joinable()) accept_thread_.join();
-    for (auto& t : workers_) {
-      if (t.joinable()) t.join();
-    }
+    stop_.store(true, std::memory_order_release);
+    ioc_.stop();
+    accept_thread_.join();
+    for (auto& t : workers_) t.join();
   }
 
   std::uint16_t port() const { return port_; }
   void release() { go_.store(true, std::memory_order_release); }
 
  private:
-  void accept_loop() {
-    for (int i = 0; i < conns_ && !stop_; ++i) {
-      tcp::socket sock(ioc_);
-      beast::error_code ec;
-      acceptor_.accept(sock, ec);
+  void accept_next(int remaining) {
+    acceptor_.async_accept([this, remaining](beast::error_code ec, tcp::socket sock) {
       if (ec) return;
-      auto ws = std::make_shared<websocket::stream<tcp::socket>>(std::move(sock));
-      ws->accept(ec);
-      if (ec) return;
-      workers_.emplace_back([this, ws] { serve(*ws); });
-    }
+      workers_.emplace_back([this, sock = std::move(sock)]() mutable {
+        serve(std::move(sock));
+      });
+      if (remaining > 1) accept_next(remaining - 1);
+    });
   }
 
-  void serve(websocket::stream<tcp::socket>& ws) {
+  void serve(tcp::socket sock) {
+    websocket::stream<tcp::socket> ws(std::move(sock));
     beast::error_code ec;
+    ws.accept(ec);
+    if (ec) return;
     ws.text(true);
     ws.write(asio::buffer(std::string(
                  R"({"type":"welcome","plan":"test","caps":{"ticks":true},"subscribed":[]})")),
              ec);
     if (ec) return;
-    while (!go_.load(std::memory_order_acquire) && !stop_) std::this_thread::yield();
+    while (!go_.load(std::memory_order_acquire)) {
+      if (stop_.load(std::memory_order_acquire)) return;
+      std::this_thread::yield();
+    }
     for (const auto& f : frames_) {
       ws.write(asio::buffer(f), ec);
       if (ec) return;
     }
     beast::flat_buffer buf;
-    while (!stop_) {
-      buf.clear();
-      ws.read(buf, ec);
-      if (ec) return;
-    }
+    ws.read(buf, ec);  // keep the socket open until its client stops
   }
 
-  int conns_ = 0;
-  int msgs_ = 0;
   asio::io_context ioc_;
   tcp::acceptor acceptor_;
   std::uint16_t port_ = 0;
@@ -106,7 +101,13 @@ class BlastServer {
   std::vector<std::string> frames_;
 };
 
-void run_case(int conns, int msgs_per_conn) {
+// One writer per count; keep different callbacks off the same cache line.
+struct alignas(64) ClientCount {
+  int ticks = 0;
+  bool welcomed = false;
+};
+
+bool run_case(int conns, int msgs_per_conn) {
   BlastServer server(conns, msgs_per_conn);
 
   tickstream::StreamConfig cfg;
@@ -115,69 +116,94 @@ void run_case(int conns, int msgs_per_conn) {
   cfg.port = server.port();
   cfg.tls = false;
   cfg.auto_reconnect = false;
-  cfg.ping_interval = std::chrono::milliseconds(60000);
+  cfg.ping_interval = std::chrono::milliseconds(0);
   cfg.liveness_timeout = std::chrono::milliseconds(0);
 
   std::mutex mu;
   std::condition_variable cv;
-  int connected = 0;
-  std::atomic<std::int64_t> received{0};
+  int ready = 0;
+  int finished = 0;
+  bool disconnected = false;
+  Clock::time_point end;
 
+  std::vector<ClientCount> counts(static_cast<std::size_t>(conns));
   std::vector<std::unique_ptr<tickstream::StreamClient>> clients;
   for (int c = 0; c < conns; ++c) {
+    auto& count = counts[static_cast<std::size_t>(c)];
     tickstream::StreamHandlers handlers;
-    handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
-      if (ev.phase == tickstream::ConnectionEvent::Phase::Connected) {
-        std::lock_guard<std::mutex> lock(mu);
-        ++connected;
-        cv.notify_all();
-      }
+    handlers.on_welcome = [&, counter = &count](const tickstream::Welcome&) {
+      if (counter->welcomed) return;
+      counter->welcomed = true;
+      std::lock_guard lock(mu);
+      ++ready;
+      cv.notify_one();
     };
-    handlers.on_tick = [&](const tickstream::Tick&) {
-      if (received.fetch_add(1, std::memory_order_relaxed) + 1 >=
-          static_cast<std::int64_t>(conns) * msgs_per_conn) {
-        std::lock_guard<std::mutex> lock(mu);
-        cv.notify_all();
-      }
+    handlers.on_connection = [&](const tickstream::ConnectionEvent& ev) {
+      if (ev.phase != tickstream::ConnectionEvent::Phase::Disconnected) return;
+      std::lock_guard lock(mu);
+      disconnected = true;
+      cv.notify_one();
+    };
+    handlers.on_tick = [&, counter = &count](const tickstream::Tick&) {
+      if (++counter->ticks != msgs_per_conn) return;
+      const auto completed_at = Clock::now();
+      std::lock_guard lock(mu);
+      end = std::max(end, completed_at);
+      ++finished;
+      cv.notify_one();
     };
     clients.push_back(std::make_unique<tickstream::StreamClient>(cfg, std::move(handlers)));
   }
   for (auto& c : clients) c->start();
-  {
-    std::unique_lock<std::mutex> lock(mu);
-    if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return connected == conns; })) {
-      std::printf("conns=%d: clients failed to connect\n", conns);
-      return;
-    }
-  }
 
-  const auto t0 = Clock::now();
-  server.release();
+  Clock::time_point start;
+  bool completed;
   {
-    std::unique_lock<std::mutex> lock(mu);
-    cv.wait_for(lock, std::chrono::seconds(20), [&] {
-      return received.load(std::memory_order_relaxed) >=
-             static_cast<std::int64_t>(conns) * msgs_per_conn;
-    });
+    std::unique_lock lock(mu);
+    cv.wait_for(lock, std::chrono::seconds(10), [&] { return ready == conns || disconnected; });
+    if (ready != conns || disconnected) {
+      std::fprintf(stderr, "conns=%d: benchmark failed before start (%d/%d welcomes)\n",
+                   conns, ready, conns);
+      return false;
+    }
+
+    start = Clock::now();
+    server.release();
+    cv.wait_for(lock, std::chrono::seconds(20), [&] { return finished == conns || disconnected; });
+    completed = finished == conns && !disconnected;
   }
-  const auto t1 = Clock::now();
   for (auto& c : clients) c->stop();
 
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  const std::int64_t got = received.load();
-  const std::int64_t total = static_cast<std::int64_t>(conns) * msgs_per_conn;
-  const double agg = static_cast<double>(got) / (elapsed_ms / 1000.0);
+  bool valid = completed;
+  for (std::size_t c = 0; c < counts.size(); ++c) {
+    const auto stats = clients[c]->stats();
+    if (counts[c].ticks != msgs_per_conn || stats.parse_errors != 0 ||
+        stats.handler_exceptions != 0) {
+      std::fprintf(stderr, "conns=%d client=%zu: ticks=%d/%d parse_errors=%llu handler_exceptions=%llu\n",
+                   conns, c, counts[c].ticks, msgs_per_conn,
+                   static_cast<unsigned long long>(stats.parse_errors),
+                   static_cast<unsigned long long>(stats.handler_exceptions));
+      valid = false;
+    }
+  }
+  if (!valid) {
+    std::fprintf(stderr, "conns=%d: benchmark incomplete; throughput not reported\n", conns);
+    return false;
+  }
+
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
+  const auto total = static_cast<long long>(conns) * msgs_per_conn;
+  const double agg = static_cast<double>(total) / (elapsed_ms / 1000.0);
   std::printf("conns=%d msgs=%lld/%lld elapsed=%.2fms aggregate=%.0f msg/s per_conn=%.0f msg/s\n",
-              conns, static_cast<long long>(got), static_cast<long long>(total), elapsed_ms,
-              agg, agg / conns);
+              conns, total, total, elapsed_ms, agg, agg / conns);
+  return true;
 }
 
 }  // namespace
 
 int main() {
   constexpr int kMsgs = 20000;
-  run_case(1, kMsgs);
-  run_case(2, kMsgs);
-  run_case(4, kMsgs);
-  return 0;
+  bool ok = true;
+  for (int conns : {1, 2, 4}) ok = run_case(conns, kMsgs) && ok;
+  return ok ? 0 : 1;
 }

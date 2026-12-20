@@ -6,3 +6,19 @@ compile_commands.json
 .idea/
 .DS_Store
 CMakeUserPresets.json
+
+# Credential values never belong in the project.
+.env
+.env.*
+config/*
+!config/hybrid.example.json
+
+# Machine-generated acceptance details stay local. Publish aggregate reports only.
+/docs/l1/live.json
+/docs/l1/offline.json
+/docs/l1/hybrid-live.json
+/docs/l1/hybrid-offline.json
+/docs/l1/hybrid-validation.json
+/docs/weekend-history/result.json
+/docs/weekend-history/resume.json
+/docs/weekend-history/finish.json
