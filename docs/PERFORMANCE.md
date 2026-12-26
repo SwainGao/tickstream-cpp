@@ -1,5 +1,8 @@
 # Performance notes
 
+For reusable design decisions and lessons from these experiments, see the
+[low-latency development guide](LOW_LATENCY_GUIDE.zh-CN.md).
+
 ## WebSocket delivery to a strategy
 
 Run `tools/verify.sh dispatch --smoke` for the installed-SDK loopback control,
