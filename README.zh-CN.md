@@ -20,19 +20,7 @@
 | `TickQueue` / `SpscRing` | 有界的单生产者、单消费者交接 | 队列满必须标记缺口，不能覆盖旧数据 |
 | 历史补洞 | 显式恢复已结束的时间区间 | 调用方负责提交前缀和错误处理 |
 
-```mermaid
-flowchart LR
-    TS[Tickstream API] -->|WebSocket 事件| WS[StreamClient]
-    TS -->|REST 快照和历史| REST[RestClient]
-    WS --> PARSE[行情解析]
-    PARSE --> CALLBACK[事件回调]
-    CALLBACK -->|可选| Q[TickQueue / SPSC]
-    Q --> STRATEGY[消费线程]
-    PARSE --> HYBRID[HybridClient]
-    REST --> HYBRID
-    HYBRID -->|检查新鲜度及缺口| STATE[MarketState]
-    REST --> BACKFILL[显式历史补洞]
-```
+![架构：行情流、REST、混合状态与可选 SPSC](docs/assets/architecture-zh-CN.svg)
 
 队列是可选路径；混合客户端使用独立串行报价线程。REST 买卖价是采样快照，不含买卖量，不能用来重建每笔成交时的盘口。
 

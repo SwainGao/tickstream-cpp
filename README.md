@@ -31,19 +31,7 @@ C++20 low-latency client for Tickstream market data (CME futures and options).
 | `TickQueue` / `SpscRing` | Bounded single-producer / single-consumer handoff | A full queue is a gap, not permission to overwrite |
 | Backfill | Explicit recovery of a closed-off interval | Caller supplies the committed prefix and handles errors |
 
-```mermaid
-flowchart LR
-    TS[Tickstream API] -->|WebSocket events| WS[StreamClient]
-    TS -->|REST snapshots and history| REST[RestClient]
-    WS --> PARSE[Frame parser]
-    PARSE --> CALLBACK[Event handlers]
-    CALLBACK -->|optional| Q[TickQueue / SPSC]
-    Q --> STRATEGY[Consumer]
-    PARSE --> HYBRID[HybridClient]
-    REST --> HYBRID
-    HYBRID -->|freshness and gap checks| STATE[MarketState]
-    REST --> BACKFILL[Explicit backfill]
-```
+![Architecture: stream, REST, hybrid and optional SPSC](docs/assets/architecture-en.svg)
 
 The queue path is optional; `HybridClient` combines the stream and a separate
 serial quote worker. A sampled spread is not a trade-time order book. See the
