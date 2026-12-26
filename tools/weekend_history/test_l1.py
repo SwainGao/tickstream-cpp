@@ -12,6 +12,13 @@ from compare import Stop, validate
 
 
 class LevelOne(unittest.TestCase):
+    def test_symbols_fixture_is_small_and_synthetic(self):
+        fixture = json.loads((run.ROOT / "tests/fixtures/symbols.json").read_text())
+        self.assertEqual(fixture["note"], "Synthetic fixture for offline tests only.")
+        self.assertEqual([row["symbol"] for row in fixture["futures"]], ["ES", "SI", "ZZ"])
+        self.assertEqual(len(fixture["options"]), 1)
+        self.assertEqual(run.silver(fixture)["current_contract"], run.PLAN["offline_contract"])
+
     def test_root_only_on_wire(self):
         for op in ("recent", "ticks", "quote"):
             self.assertEqual(run.query(op)["symbol"], "SI")
@@ -21,7 +28,7 @@ class LevelOne(unittest.TestCase):
 
     def test_mapping_is_evidence_not_a_target(self):
         row = dict(symbol="SI", exchange="COMEX", subscribed=True, contract="SIH7",
-                   contractSince="2026-11-25T01:25:49.675289754+00:00")
+                   contractSince="2026-01-01T00:00:00.000000001Z")
         self.assertEqual(run.silver({"futures": [row]})["attribution"], "mapped_at_window")
         for value in (None, "2026-12-18T15:00:00.000000001Z", "2026-12-19T00:00:00Z"):
             row["contractSince"] = value
