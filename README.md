@@ -1,5 +1,9 @@
 # tickstream-cpp
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white) ![License: MIT](https://img.shields.io/badge/License-MIT-2E7D32) [![CI](https://github.com/SwainGao/tickstream-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/SwainGao/tickstream-cpp/actions/workflows/ci.yml)
+
 **Disclaimer:** `tickstream-cpp` is an independent, unofficial open-source project.
 It is not affiliated with, endorsed by, or sponsored by Tickstream. “Tickstream”
 is a trademark of its respective owner.
@@ -16,6 +20,30 @@ determining whether the service and client are suitable for their intended use.
 C++20 low-latency client for Tickstream market data (CME futures and options).
 
 [中文开发报告](docs/REVIEW.zh-CN.md) · [L1 修复与验收](docs/l1/README.md) · [混合行情](docs/l1/HYBRID.zh-CN.md) · [Performance and reproduction](docs/PERFORMANCE.md)
+
+## At a glance
+
+| Component | Purpose | Important boundary |
+| --- | --- | --- |
+| `StreamClient` | WebSocket events and reconnect lifecycle | Resubscription does not recover missing trades |
+| `RestClient` | Quotes, symbols and historical queries | A quote is a snapshot; access depends on entitlement |
+| `HybridClient` | Combine streaming trades with sampled quotes | `ready()` requires fresh data and no known gap |
+| `TickQueue` / `SpscRing` | Bounded single-producer / single-consumer handoff | A full queue is a gap, not permission to overwrite |
+| Backfill | Explicit recovery of a closed-off interval | Caller supplies the committed prefix and handles errors |
+
+![Architecture: stream, REST, hybrid and optional SPSC](docs/assets/architecture-en.svg)
+
+The queue path is optional; `HybridClient` combines the stream and a separate
+serial quote worker. A sampled spread is not a trade-time order book. See the
+[SI validation report](docs/l1/HYBRID.zh-CN.md) for measured scope and the
+[performance notes](docs/PERFORMANCE.md) for benchmark conditions.
+
+### Start here
+
+1. [Build and test](#build), then [install the package](#consuming-the-installed-package).
+2. For trade and quote semantics, read [Futures L1](#futures-l1-snapshots-ticks-and-gaps).
+3. Choose [direct callbacks or an SPSC handoff](#choosing-a-tick-delivery-path); consult the [hybrid example](#hybrid-l1-streaming-trades-with-a-sampled-spread) if both feeds are needed.
+4. Run live examples only with your own authorized credentials and an agreed request budget; offline tests do not require an API key.
 
 ## Highlights
 
