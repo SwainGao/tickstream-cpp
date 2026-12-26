@@ -35,7 +35,7 @@ class Controls(unittest.TestCase):
             conn.close.assert_called_once()
         reply.status = 200
         row = {"symbol":"SI", "exchange":"COMEX", "subscribed":True, "contract":"SIH7",
-               "contractSince":"2026-11-25T01:25:49.675289754+00:00"}
+               "contractSince":"2026-01-01T00:00:00.000000001Z"}
         reply.read.return_value = json.dumps({"futures":[row]}).encode()
         self.assertEqual(c.mapping("loopback")["contract"], "SIH7")
         for rows in ([row, row], [{**row, "contract":"SI"}], [{**row, "subscribed":False}]):

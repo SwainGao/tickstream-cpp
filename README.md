@@ -1,5 +1,18 @@
 # tickstream-cpp
 
+**Disclaimer:** `tickstream-cpp` is an independent, unofficial open-source project.
+It is not affiliated with, endorsed by, or sponsored by Tickstream. “Tickstream”
+is a trademark of its respective owner.
+
+**Commercial and compliance risks:** Using this client and the Tickstream
+service involves commercial, operational and regulatory risks. Before use,
+independently assess the applicable [Tickstream terms](https://tick-stream.xyz/terms),
+exchange and data-vendor rules, subscription classification, permitted use and
+redistribution restrictions. Use your own valid credentials and subscription.
+Service interruptions, delayed or incorrect data, and software defects can
+cause financial loss. Each user is responsible for evaluating these risks and
+determining whether the service and client are suitable for their intended use.
+
 C++20 low-latency client for Tickstream market data (CME futures and options).
 
 [中文开发报告](docs/REVIEW.zh-CN.md) · [L1 修复与验收](docs/l1/README.md) · [混合行情](docs/l1/HYBRID.zh-CN.md) · [Performance and reproduction](docs/PERFORMANCE.md)
@@ -322,6 +335,19 @@ tests](docs/l1/TAIL.zh-CN.md) before choosing dedicated cores.
   POD structs (never raw `string_view`/`span` views) into one `SpscRing<T>` per
   connection (see `tests/multi_connection_test.cpp` and
   `benchmarks/bench_multi_conn.cpp`).
+
+## License and references
+
+This project is distributed under the [MIT License](LICENSE). Its API design
+and compatibility work reference the official [Tickstream Python SDK](https://github.com/Alx90s/tickstream-python/tree/1cd74c2ee7a4b9cd11a9c503d49ba029ee27f0ee)
+and [Rust SDK](https://github.com/Alx90s/tickstream-rust/tree/498e01b723d7774c386f1bc765b5dac8ecec879c).
+Each upstream SDK is MIT-licensed; their copyright and license text are included
+in [third-party notices](THIRD_PARTY_NOTICES.md). See their respective
+[Python license](https://github.com/Alx90s/tickstream-python/blob/1cd74c2ee7a4b9cd11a9c503d49ba029ee27f0ee/LICENSE)
+and [Rust license](https://github.com/Alx90s/tickstream-rust/blob/498e01b723d7774c386f1bc765b5dac8ecec879c/LICENSE).
+Their software licenses do not grant market-data redistribution rights. Review
+the applicable [Tickstream terms](https://tick-stream.xyz/terms), exchange
+terms, and account entitlements before using or sharing data.
 
 ## Layout
 
